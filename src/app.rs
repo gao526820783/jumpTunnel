@@ -1100,49 +1100,52 @@ impl JumpApp {
     }
 
     fn draw_tunnel_list(&mut self, ui: &mut egui::Ui) {
-        ui.heading("隧道列表");
+        ui.heading(format!("隧道列表（{}）", self.tunnels.len()));
         ui.separator();
         let ids: Vec<String> = self.tunnels.iter().map(|t| t.id.clone()).collect();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if ids.is_empty() {
-                ui.label("暂无隧道，点击「新建」添加");
-            }
-            for id in ids {
-                let Some(cfg) = self.tunnels.iter().find(|t| t.id == id).cloned() else {
-                    continue;
-                };
-                let status = self
-                    .runtimes
-                    .get(&id)
-                    .map(|rt| rt.status)
-                    .unwrap_or(TunnelStatus::Stopped);
-                let selected = !self.creating && self.selected.as_deref() == Some(id.as_str());
-                let color = match status {
-                    TunnelStatus::Running => egui::Color32::from_rgb(46, 160, 67),
-                    TunnelStatus::Starting => egui::Color32::from_rgb(230, 160, 30),
-                    TunnelStatus::Stopped => egui::Color32::GRAY,
-                };
-                let mut action = None;
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(selected, &cfg.name).clicked() {
-                        action = Some("select");
-                    }
-                    ui.colored_label(color, status_label(status));
-                    for button in tunnel_button_actions(cfg.mode, status) {
-                        if ui.button(*button).clicked() {
-                            action = Some(*button);
-                        }
-                    }
-                });
-                match action {
-                    Some("select") => self.select_tunnel(&id),
-                    Some("启动") => self.start_tunnel(&id),
-                    Some("停止") => self.stop_tunnel(&id),
-                    Some("探测") => self.probe_tunnel(&id),
-                    _ => {}
+        egui::ScrollArea::vertical()
+            .id_salt("tunnel_list_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                if ids.is_empty() {
+                    ui.label("暂无隧道，点击「新建」添加");
                 }
-            }
-        });
+                for id in ids {
+                    let Some(cfg) = self.tunnels.iter().find(|t| t.id == id).cloned() else {
+                        continue;
+                    };
+                    let status = self
+                        .runtimes
+                        .get(&id)
+                        .map(|rt| rt.status)
+                        .unwrap_or(TunnelStatus::Stopped);
+                    let selected = !self.creating && self.selected.as_deref() == Some(id.as_str());
+                    let color = match status {
+                        TunnelStatus::Running => egui::Color32::from_rgb(46, 160, 67),
+                        TunnelStatus::Starting => egui::Color32::from_rgb(230, 160, 30),
+                        TunnelStatus::Stopped => egui::Color32::GRAY,
+                    };
+                    let mut action = None;
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(selected, &cfg.name).clicked() {
+                            action = Some("select");
+                        }
+                        ui.colored_label(color, status_label(status));
+                        for button in tunnel_button_actions(cfg.mode, status) {
+                            if ui.button(*button).clicked() {
+                                action = Some(*button);
+                            }
+                        }
+                    });
+                    match action {
+                        Some("select") => self.select_tunnel(&id),
+                        Some("启动") => self.start_tunnel(&id),
+                        Some("停止") => self.stop_tunnel(&id),
+                        Some("探测") => self.probe_tunnel(&id),
+                        _ => {}
+                    }
+                }
+            });
     }
 
     fn draw_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1486,23 +1489,19 @@ impl eframe::App for JumpApp {
             ctx.request_repaint_after(POLL_INTERVAL);
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::TopBottomPanel::top("messages").show(ctx, |ui| {
             self.draw_messages(ui);
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(280.0, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| self.draw_tunnel_list(ui),
-                );
-                ui.separator();
-                ui.vertical(|ui| {
-                    self.draw_toolbar(ui, ctx);
-                    ui.separator();
-                    self.draw_form(ui);
-                    ui.separator();
-                    self.draw_logs(ui);
-                });
-            });
+        });
+        egui::SidePanel::left("tunnel_list_panel")
+            .resizable(true)
+            .default_width(300.0)
+            .show(ctx, |ui| self.draw_tunnel_list(ui));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.draw_toolbar(ui, ctx);
+            ui.separator();
+            self.draw_form(ui);
+            ui.separator();
+            self.draw_logs(ui);
         });
     }
 }
