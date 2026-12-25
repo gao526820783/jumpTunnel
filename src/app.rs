@@ -377,6 +377,7 @@ pub struct JumpApp {
     js_mfa_seed: Option<(String, String)>,
     js_session: Option<jumpserver::AuthSession>,
     js_assets: Vec<JsAsset>,
+    js_asset_filter: String,
     js_accounts: Vec<JsAccount>,
     js_discovery_error: Option<String>,
     js_discovery_notice: Option<String>,
@@ -474,6 +475,7 @@ impl JumpApp {
             js_mfa_seed: None,
             js_session: None,
             js_assets: Vec::new(),
+            js_asset_filter: String::new(),
             js_accounts: Vec::new(),
             js_discovery_error: None,
             js_discovery_notice: None,
@@ -682,10 +684,12 @@ impl JumpApp {
         match jumpserver::list_assets(&session, &base_url, &username) {
             Ok(assets) => {
                 let total = assets.len();
-                let ssh_assets: Vec<_> = assets.into_iter().filter(|a| a.is_ssh_host()).collect();
-                self.js_assets = ssh_assets;
+                let ssh_count = assets.iter().filter(|a| a.is_ssh_host()).count();
+                let ssh_assets: Vec<_> =
+                    assets.iter().filter(|a| a.is_ssh_host()).cloned().collect();
+                self.js_assets = assets;
                 self.js_session = Some(session);
-                let matched = jumpserver::pick_asset(&self.js_assets, &self.form.target_host).ok();
+                let matched = jumpserver::pick_asset(&ssh_assets, &self.form.target_host).ok();
                 if let Some(asset) = matched {
                     self.form.target_host = asset.address.clone();
                     self.form_dirty = true;
@@ -694,8 +698,8 @@ impl JumpApp {
                     self.js_accounts.clear();
                 }
                 self.js_discovery_notice = Some(format!(
-                    "已拉取 {total} 台授权资产（其中 {} 台可用于 SSH 跳板）；临时 Token 仅保存在内存中，不会写入配置文件",
-                    self.js_assets.len()
+                    "已拉取 {total} 台授权资产（{ssh_count} 台 Linux/SSH 跳板主机，{} 台数据库资产）；临时 Token 仅保存在内存中，不会写入配置文件",
+                    total - ssh_count
                 ));
             }
             Err(err) => self.js_discovery_error = Some(err),
@@ -722,9 +726,11 @@ impl JumpApp {
         match jumpserver::list_assets_by_key(&self.js_api) {
             Ok(assets) => {
                 let total = assets.len();
-                let ssh_assets: Vec<_> = assets.into_iter().filter(|a| a.is_ssh_host()).collect();
-                self.js_assets = ssh_assets;
-                let matched = jumpserver::pick_asset(&self.js_assets, &self.form.target_host).ok();
+                let ssh_count = assets.iter().filter(|a| a.is_ssh_host()).count();
+                let ssh_assets: Vec<_> =
+                    assets.iter().filter(|a| a.is_ssh_host()).cloned().collect();
+                self.js_assets = assets;
+                let matched = jumpserver::pick_asset(&ssh_assets, &self.form.target_host).ok();
                 if let Some(asset) = matched {
                     self.form.target_host = asset.address.clone();
                     self.form_dirty = true;
@@ -734,8 +740,8 @@ impl JumpApp {
                 }
                 if self.js_discovery_notice.is_none() {
                     self.js_discovery_notice = Some(format!(
-                        "已拉取 {total} 台授权资产（其中 {} 台 Linux/SSH 主机可作跳板）；数据库资产请把地址填到「远端目标」",
-                        self.js_assets.len()
+                        "已拉取 {total} 台授权资产（{ssh_count} 台 Linux/SSH 跳板主机，{} 台数据库资产，可在下方下拉框直接选择）",
+                        total - ssh_count
                     ));
                 }
             }
@@ -1359,33 +1365,142 @@ impl JumpApp {
                 ui.colored_label(egui::Color32::from_rgb(40, 120, 60), notice);
             }
             if !self.js_assets.is_empty() {
-                let assets = self.js_assets.clone();
-                let current = self.form.target_host.trim().to_string();
-                let selected = assets
+                let all = self.js_assets.clone();
+                let ssh_total = all.iter().filter(|a| a.is_ssh_host()).count();
+                let db_total = all.len() - ssh_total;
+                ui.horizontal(|ui| {
+                    ui.label("筛选资产");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.js_asset_filter)
+                            .hint_text("输入名称或 IP 过滤，如 newdata、aliMysql"),
+                    );
+                    if ui.button("清空").clicked() {
+                        self.js_asset_filter.clear();
+                    }
+                });
+                let filter = self.js_asset_filter.trim().to_lowercase();
+                let matches = |a: &JsAsset| {
+                    filter.is_empty()
+                        || a.name.to_lowercase().contains(&filter)
+                        || a.address.to_lowercase().contains(&filter)
+                        || a.r#type
+                            .as_ref()
+                            .is_some_and(|t| t.label.to_lowercase().contains(&filter))
+                };
+                let ssh_assets: Vec<JsAsset> = all
                     .iter()
-                    .find(|a| a.id == current || a.address == current || a.name == current)
+                    .filter(|a| a.is_ssh_host() && matches(a))
+                    .cloned()
+                    .collect();
+                let db_assets: Vec<JsAsset> = all
+                    .iter()
+                    .filter(|a| a.is_database() && matches(a))
+                    .cloned()
+                    .collect();
+
+                let current = self.form.target_host.trim().to_string();
+                let selected = all
+                    .iter()
+                    .find(|a| {
+                        a.is_ssh_host()
+                            && (a.id == current || a.address == current || a.name == current)
+                    })
                     .map(|a| a.id.clone())
                     .unwrap_or_default();
-                let selected_text = assets
+                let selected_text = all
                     .iter()
                     .find(|a| a.id == selected)
-                    .map(|a| format!("{} ({})", a.name, a.address))
-                    .unwrap_or_else(|| "请选择资产".into());
+                    .map(|a| a.picker_label())
+                    .unwrap_or_else(|| "请选择 Linux/SSH 跳板主机".into());
                 let mut pending_asset = None;
-                egui::ComboBox::from_label("跳板资产（仅 Linux/SSH 主机）")
-                    .selected_text(selected_text)
-                    .show_ui(ui, |ui| {
-                        for asset in &assets {
-                            let label = format!("{} ({})", asset.name, asset.address);
-                            if ui.selectable_label(selected == asset.id, label).clicked() {
-                                self.form.target_host = asset.address.clone();
-                                self.form_dirty = true;
-                                pending_asset = Some(asset.id.clone());
-                            }
+                egui::ComboBox::from_label(format!(
+                    "跳板资产（Linux/SSH 主机 · 共 {ssh_total} 台）"
+                ))
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    if ssh_assets.is_empty() {
+                        ui.label("没有匹配的 Linux/SSH 主机");
+                    }
+                    for asset in &ssh_assets {
+                        let label = asset.picker_label();
+                        if ui.selectable_label(selected == asset.id, label).clicked() {
+                            self.form.target_host = asset.address.clone();
+                            self.form_dirty = true;
+                            pending_asset = Some(asset.id.clone());
                         }
-                    });
+                    }
+                });
                 if let Some(asset_id) = pending_asset {
                     self.js_load_accounts(&asset_id);
+                }
+
+                if db_total > 0 {
+                    let current_remote = self.form.remote_host.trim().to_string();
+                    let selected_db = all
+                        .iter()
+                        .find(|a| a.is_database() && a.address == current_remote)
+                        .map(|a| a.id.clone())
+                        .unwrap_or_default();
+                    let selected_db_text = all
+                        .iter()
+                        .find(|a| a.id == selected_db)
+                        .map(|a| a.picker_label())
+                        .unwrap_or_else(|| {
+                            format!("请选择数据库资产（共 {db_total} 台，自动填远端目标）")
+                        });
+                    let mut pending_db: Option<JsAsset> = None;
+                    egui::ComboBox::from_label("数据库资产（自动填远端目标）")
+                        .selected_text(selected_db_text)
+                        .show_ui(ui, |ui| {
+                            if db_assets.is_empty() {
+                                ui.label("没有匹配的数据库资产");
+                            }
+                            for asset in &db_assets {
+                                let label = asset.picker_label();
+                                if ui
+                                    .selectable_label(selected_db == asset.id, label)
+                                    .clicked()
+                                {
+                                    pending_db = Some(asset.clone());
+                                }
+                            }
+                        });
+                    if let Some(db) = pending_db {
+                        let port = db.db_port();
+                        self.form.remote_host = db.address.clone();
+                        self.form.remote_port = port;
+                        self.form_dirty = true;
+                        let same_host = all
+                            .iter()
+                            .find(|a| a.is_ssh_host() && a.address == db.address)
+                            .cloned();
+                        if let Some(host) = same_host {
+                            self.form.target_host = host.address.clone();
+                            self.js_load_accounts(&host.id);
+                            self.js_discovery_notice = Some(format!(
+                                "已选数据库「{}」：远端目标 {}:{}；跳板主机自动匹配为同地址的「{}」",
+                                db.name, db.address, port, host.name
+                            ));
+                        } else {
+                            let current_is_ssh = all.iter().any(|a| {
+                                a.is_ssh_host()
+                                    && (a.id == current
+                                        || a.address == current
+                                        || a.name == current)
+                            });
+                            self.js_discovery_notice = Some(if current_is_ssh {
+                                format!(
+                                    "已选数据库「{}」：远端目标设为 {}:{}",
+                                    db.name, db.address, port
+                                )
+                            } else {
+                                format!(
+                                    "已选数据库「{}」：远端目标设为 {}:{}；请再在上方选择一台能访问该数据库的 Linux/SSH 跳板主机",
+                                    db.name, db.address, port
+                                )
+                            });
+                        }
+                    }
                 }
             }
             if self.js_accounts.len() > 1 {
@@ -1581,6 +1696,7 @@ mod tests {
             js_mfa_seed: None,
             js_session: None,
             js_assets: Vec::new(),
+            js_asset_filter: String::new(),
             js_accounts: Vec::new(),
             js_discovery_error: None,
             js_discovery_notice: None,

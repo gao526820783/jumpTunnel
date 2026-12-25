@@ -50,9 +50,9 @@ pub struct JsAsset {
 }
 
 impl JsAsset {
-    /// KoKo's port forwarding opens an SSH client to the selected asset, so
-    /// database/Redis assets can never serve as a jump box.
-    pub fn is_ssh_host(&self) -> bool {
+    /// Database assets (MySQL/Redis/...) cannot be used as an SSH jump box,
+    /// but their address/port is exactly what the tunnel's remote target needs.
+    pub fn is_database(&self) -> bool {
         let db_category = self
             .category
             .as_ref()
@@ -63,7 +63,54 @@ impl JsAsset {
                 "mysql" | "mariadb" | "redis" | "postgresql" | "sqlserver" | "oracle" | "mongodb"
             )
         });
-        !db_category && !db_type
+        db_category || db_type
+    }
+
+    /// KoKo's port forwarding opens an SSH client to the selected asset, so
+    /// database/Redis assets can never serve as a jump box.
+    pub fn is_ssh_host(&self) -> bool {
+        !self.is_database()
+    }
+
+    /// Default TCP port for database assets, used to prefill `remote_port`
+    /// when the asset is picked from the database list.
+    pub fn db_port(&self) -> u16 {
+        match self
+            .r#type
+            .as_ref()
+            .map(|t| t.value.to_ascii_lowercase())
+            .unwrap_or_default()
+            .as_str()
+        {
+            "mysql" | "mariadb" => 3306,
+            "redis" => 6379,
+            "postgresql" => 5432,
+            "sqlserver" => 1433,
+            "oracle" => 1521,
+            "mongodb" => 27017,
+            _ => 3306,
+        }
+    }
+
+    /// Label shown in asset pickers, e.g. `newdata (172.31.33.239 · Linux)`.
+    pub fn picker_label(&self) -> String {
+        let kind = self
+            .r#type
+            .as_ref()
+            .map(|t| t.label.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                self.category
+                    .as_ref()
+                    .map(|c| c.label.trim().to_string())
+                    .unwrap_or_default()
+            });
+        if kind.is_empty() {
+            format!("{} ({})", self.name, self.address)
+        } else {
+            format!("{} ({}) · {}", self.name, self.address, kind)
+        }
     }
 }
 
@@ -826,9 +873,14 @@ mod tests {
             ]
         });
         let assets = parse_assets(&body);
+        assert!(assets[0].is_database());
         assert!(!assets[0].is_ssh_host());
+        assert_eq!(assets[0].db_port(), 3306);
+        assert!(assets[0].picker_label().contains("MySQL"));
+        assert!(!assets[1].is_database());
         assert!(assets[1].is_ssh_host());
         assert!(assets[2].is_ssh_host());
+        assert!(!assets[2].is_database());
     }
 
     #[test]
