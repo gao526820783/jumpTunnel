@@ -150,6 +150,7 @@ mod tests {
             id: "prod-mysql".into(),
             name: "生产 MySQL".into(),
             mode: TunnelMode::Terminal,
+            proxy: crate::config::ProxyKind::Ssh,
             local_host: "127.0.0.1".into(),
             local_port: 13306,
             jump_host: "jump.example.com".into(),
@@ -312,6 +313,29 @@ mod tests {
             super::escape_applescript("a\nb\rc\\d\"e"),
             "a\" & linefeed & \"b\" & return & \"c\\\\d\\\"e"
         );
+    }
+
+    #[test]
+    fn jumpserver_terminal_launcher_uses_encoded_destination() {
+        let mut cfg = sample_config();
+        cfg.proxy = crate::config::ProxyKind::JumpServer;
+        cfg.jump_host = "js.example.com".into();
+        cfg.jump_port = 2222;
+        cfg.jump_user = "alice".into();
+        cfg.target_host = "10.0.0.5".into();
+        cfg.target_port = 0;
+        cfg.target_user = "root".into();
+        let cmd = build_ssh_command_string(&cfg);
+        assert!(!cmd.contains("BatchMode=yes"));
+        assert!(!cmd.contains("-J"));
+        assert!(cmd.contains("-p 2222 'alice#root#10.0.0.5@js.example.com'"));
+        let (_, wt_args) = build_launcher(TerminalKind::Windows, &cfg);
+        assert_eq!(
+            wt_args.last().unwrap(),
+            "alice#root#10.0.0.5@js.example.com"
+        );
+        let (_, fallback_args) = super::build_fallback_launcher(&cfg).unwrap();
+        assert_eq!(fallback_args.last().unwrap(), wt_args.last().unwrap());
     }
 
     #[test]

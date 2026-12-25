@@ -1,7 +1,7 @@
 use eframe::egui;
 
 use crate::autostart::{SystemAutoStart, sync_autostart};
-use crate::config::{ConfigFile, TunnelConfig, TunnelMode};
+use crate::config::{ConfigFile, ProxyKind, TunnelConfig, TunnelMode};
 use crate::probe;
 use crate::process::{SystemSpawner, TunnelHandle};
 use crate::terminal::{
@@ -245,6 +245,30 @@ fn spawn_terminal_launcher(cfg: &TunnelConfig) -> Result<(), String> {
     }
 }
 
+/// Adjusts form defaults when switching between OpenSSH two-hop and JumpServer
+/// direct asset login. JumpServer uses KoKo's port (2222) and does not need the
+/// target asset's SSH port; MFA typically requires the interactive terminal mode.
+pub fn apply_proxy_kind(form: &mut TunnelConfig, proxy: ProxyKind) {
+    form.proxy = proxy;
+    match proxy {
+        ProxyKind::JumpServer => {
+            if form.jump_port == 22 || form.jump_port == 0 {
+                form.jump_port = 2222;
+            }
+            form.target_port = 0;
+            form.mode = TunnelMode::Terminal;
+        }
+        ProxyKind::Ssh => {
+            if form.jump_port == 2222 {
+                form.jump_port = 22;
+            }
+            if form.target_port == 0 {
+                form.target_port = 6622;
+            }
+        }
+    }
+}
+
 fn default_form(tunnels: &[TunnelConfig]) -> TunnelConfig {
     let mut n = tunnels.len() + 1;
     let mut id = format!("tunnel-{n}");
@@ -256,6 +280,7 @@ fn default_form(tunnels: &[TunnelConfig]) -> TunnelConfig {
         id,
         name: format!("新隧道 {n}"),
         mode: TunnelMode::Background,
+        proxy: ProxyKind::Ssh,
         local_host: "127.0.0.1".into(),
         local_port: 13306,
         jump_host: String::new(),
@@ -871,6 +896,25 @@ impl JumpApp {
             ui.label("名称");
             changed |= ui.text_edit_singleline(&mut self.form.name).changed();
         });
+        let previous_proxy = self.form.proxy;
+        ui.horizontal(|ui| {
+            ui.label("连接方式");
+            changed |= ui
+                .radio_value(&mut self.form.proxy, ProxyKind::Ssh, "常规 SSH (-J)")
+                .changed();
+            changed |= ui
+                .radio_value(
+                    &mut self.form.proxy,
+                    ProxyKind::JumpServer,
+                    "JumpServer 直连",
+                )
+                .changed();
+        });
+        let new_proxy = self.form.proxy;
+        if new_proxy != previous_proxy {
+            apply_proxy_kind(&mut self.form, new_proxy);
+            changed = true;
+        }
         ui.horizontal(|ui| {
             ui.label("启动模式");
             changed |= ui
@@ -888,30 +932,74 @@ impl JumpApp {
                 .add(egui::DragValue::new(&mut self.form.local_port).range(1..=65535))
                 .changed();
         });
+        let jumpserver = self.form.proxy == ProxyKind::JumpServer;
         ui.horizontal(|ui| {
-            ui.label("跳板机");
+            ui.label(if jumpserver {
+                "JumpServer"
+            } else {
+                "跳板机"
+            });
             changed |= ui.text_edit_singleline(&mut self.form.jump_host).changed();
             ui.label("端口");
             changed |= ui
                 .add(egui::DragValue::new(&mut self.form.jump_port).range(1..=65535))
                 .changed();
-            ui.label("用户");
+            ui.label(if jumpserver {
+                "JS 登录用户"
+            } else {
+                "用户"
+            })
+            .on_hover_text(if jumpserver {
+                "登录 JumpServer 网页/SSH 的账号（如 zhangsan，也支持邮箱账号）"
+            } else {
+                "跳板机 SSH 登录用户名"
+            });
             changed |= ui.text_edit_singleline(&mut self.form.jump_user).changed();
         });
         ui.horizontal(|ui| {
-            ui.label("目标主机");
+            ui.label(if jumpserver {
+                "资产 IP/ID"
+            } else {
+                "目标主机"
+            })
+            .on_hover_text(if jumpserver {
+                "JumpServer 资产列表里的服务器 IP / 名称 / ID，无需填写目标 SSH 端口"
+            } else {
+                "目标主机地址"
+            });
             changed |= ui
                 .text_edit_singleline(&mut self.form.target_host)
                 .changed();
-            ui.label("端口");
-            changed |= ui
-                .add(egui::DragValue::new(&mut self.form.target_port).range(1..=65535))
-                .changed();
-            ui.label("用户");
+            if !jumpserver {
+                ui.label("端口");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.form.target_port).range(1..=65535))
+                    .changed();
+            }
+            ui.label(if jumpserver {
+                "资产系统用户"
+            } else {
+                "用户"
+            })
+            .on_hover_text(if jumpserver {
+                "JumpServer 为该资产授权的系统用户（如 root / deploy），RSA 证书由 JumpServer 托管"
+            } else {
+                "目标主机 SSH 登录用户名"
+            });
             changed |= ui
                 .text_edit_singleline(&mut self.form.target_user)
                 .changed();
         });
+        if jumpserver {
+            ui.colored_label(
+                egui::Color32::from_rgb(40, 100, 180),
+                "登录名将拼成「JS 登录用户#资产系统用户#资产 IP/ID」；资产端口与证书由 JumpServer 托管。",
+            );
+            ui.colored_label(
+                egui::Color32::from_rgb(40, 100, 180),
+                "服务端需开启 ENABLE_LOCAL_PORT_FORWARD；需要 MFA/验证码请选择「终端」模式。",
+            );
+        }
         ui.horizontal(|ui| {
             ui.label("远端目标");
             changed |= ui
@@ -1010,13 +1098,14 @@ impl eframe::App for JumpApp {
 #[cfg(test)]
 mod tests {
     use super::TunnelStatus;
-    use crate::config::{ConfigFile, TunnelConfig, TunnelMode};
+    use crate::config::{ConfigFile, ProxyKind, TunnelConfig, TunnelMode};
 
     fn sample_config() -> TunnelConfig {
         TunnelConfig {
             id: "prod-mysql".into(),
             name: "生产 MySQL".into(),
             mode: TunnelMode::Background,
+            proxy: ProxyKind::Ssh,
             local_host: "127.0.0.1".into(),
             local_port: 13306,
             jump_host: "jump.example.com".into(),
@@ -1190,6 +1279,34 @@ mod tests {
             super::tunnel_button_actions(TunnelMode::Terminal, TunnelStatus::Running),
             &["探测", "停止"]
         );
+    }
+
+    #[test]
+    fn switching_proxy_kind_updates_defaults_and_preserves_custom_port() {
+        let mut cfg = sample_config();
+        super::apply_proxy_kind(&mut cfg, ProxyKind::JumpServer);
+        assert_eq!(cfg.proxy, ProxyKind::JumpServer);
+        assert_eq!(cfg.jump_port, 2222);
+        assert_eq!(cfg.target_port, 0);
+        assert_eq!(cfg.mode, TunnelMode::Terminal);
+        assert_eq!(cfg.validate(), Ok(()));
+
+        super::apply_proxy_kind(&mut cfg, ProxyKind::Ssh);
+        assert_eq!(cfg.proxy, ProxyKind::Ssh);
+        assert_eq!(cfg.jump_port, 22);
+        assert_eq!(cfg.target_port, 6622);
+
+        let mut custom = sample_config();
+        custom.jump_port = 2223;
+        super::apply_proxy_kind(&mut custom, ProxyKind::JumpServer);
+        assert_eq!(custom.jump_port, 2223);
+
+        // egui::radio_value mutates form.proxy before we adjust defaults.
+        let mut after_radio = sample_config();
+        after_radio.proxy = ProxyKind::JumpServer;
+        super::apply_proxy_kind(&mut after_radio, ProxyKind::JumpServer);
+        assert_eq!(after_radio.jump_port, 2222);
+        assert_eq!(after_radio.mode, TunnelMode::Terminal);
     }
 
     #[test]

@@ -60,11 +60,24 @@ pub enum TunnelMode {
     Terminal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyKind {
+    /// Standard two-hop OpenSSH connection using `-J jump -p target_port user@target`.
+    #[default]
+    Ssh,
+    /// JumpServer KoKo direct asset login: encodes `jump_user@target_user@target_host`
+    /// into the SSH destination and connects to JumpServer's SSH port (usually 2222).
+    JumpServer,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelConfig {
     pub id: String,
     pub name: String,
     pub mode: TunnelMode,
+    #[serde(default)]
+    pub proxy: ProxyKind,
     pub local_host: String,
     pub local_port: u16,
     pub jump_host: String,
@@ -86,6 +99,8 @@ pub enum ConfigError {
     EmptyField(&'static str),
     #[error("local_host must be 127.0.0.1 or localhost, got: {0}")]
     InvalidLocalHost(String),
+    #[error("field contains characters reserved for KoKo asset routing: {0}")]
+    InvalidField(&'static str),
     #[error("failed to parse config TOML: {0}")]
     Parse(String),
     #[error("failed to serialize config TOML: {0}")]
@@ -164,12 +179,11 @@ impl ConfigFile {
 
 impl TunnelConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        for port in [
-            self.local_port,
-            self.jump_port,
-            self.target_port,
-            self.remote_port,
-        ] {
+        let mut ports = vec![self.local_port, self.jump_port, self.remote_port];
+        if self.proxy == ProxyKind::Ssh {
+            ports.push(self.target_port);
+        }
+        for port in ports {
             if !(1..=65535).contains(&port) {
                 return Err(ConfigError::InvalidPort(port));
             }
@@ -189,6 +203,31 @@ impl TunnelConfig {
 
         if self.local_host != "127.0.0.1" && self.local_host != "localhost" {
             return Err(ConfigError::InvalidLocalHost(self.local_host.clone()));
+        }
+
+        if self.proxy == ProxyKind::JumpServer {
+            // KoKo's `#` format splits the SSH username into
+            // `jump_user#target_user#target_host`; '@' is allowed in jump_user
+            // (email-style accounts), because OpenSSH splits at the last '@'.
+            for (field, value) in [
+                ("jump_user", &self.jump_user),
+                ("target_user", &self.target_user),
+                ("target_host", &self.target_host),
+            ] {
+                if value
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '#')
+                {
+                    return Err(ConfigError::InvalidField(field));
+                }
+            }
+            if self
+                .jump_host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(ConfigError::InvalidField("jump_host"));
+            }
         }
 
         Ok(())
@@ -236,6 +275,7 @@ mod tests {
             id: "prod-mysql".into(),
             name: "生产 MySQL".into(),
             mode: TunnelMode::Background,
+            proxy: super::ProxyKind::Ssh,
             local_host: "127.0.0.1".into(),
             local_port: 13306,
             jump_host: "jump.example.com".into(),
@@ -583,6 +623,69 @@ extra_args = []
             .collect();
         assert!(leftovers.is_empty(), "tmp files left behind: {leftovers:?}");
         assert!(count >= 1);
+    }
+
+    #[test]
+    fn jumpserver_ignores_target_port_and_rejects_delimiters() {
+        let mut cfg = valid_config();
+        cfg.proxy = super::ProxyKind::JumpServer;
+        cfg.jump_port = 2222;
+        cfg.target_port = 0;
+        assert_eq!(cfg.validate(), Ok(()));
+
+        for bad in ["a#b", "a b", "a\tb", "a\nb"] {
+            let mut cfg = cfg.clone();
+            cfg.target_user = bad.into();
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::InvalidField(_))),
+                "expected InvalidField for target_user={bad:?}"
+            );
+            let mut cfg = cfg.clone();
+            cfg.jump_user = bad.into();
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::InvalidField(_))),
+                "expected InvalidField for jump_user={bad:?}"
+            );
+            let mut cfg = cfg.clone();
+            cfg.target_host = bad.into();
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::InvalidField(_))),
+                "expected InvalidField for target_host={bad:?}"
+            );
+        }
+
+        // Email-style JumpServer usernames contain '@' and must be accepted.
+        cfg.jump_user = "zhangsan@company.com".into();
+        assert_eq!(cfg.validate(), Ok(()));
+    }
+
+    #[test]
+    fn legacy_config_defaults_to_ssh_proxy() {
+        let tmp = TempDir::new("legacy-proxy");
+        let path = tmp.path().join("config.toml");
+        let legacy = r#"version = 1
+autostart = false
+
+[[tunnels]]
+id = "legacy"
+name = "旧配置"
+mode = "background"
+local_host = "127.0.0.1"
+local_port = 13306
+jump_host = "jump.example.com"
+jump_port = 22
+jump_user = "ops"
+target_host = "10.0.0.5"
+target_port = 6622
+target_user = "deploy"
+remote_host = "127.0.0.1"
+remote_port = 3306
+extra_args = []
+"#;
+        fs::write(&path, legacy).unwrap();
+        let file = ConfigFile::load(&path).unwrap();
+        assert_eq!(file.tunnels.len(), 1);
+        assert_eq!(file.tunnels[0].proxy, super::ProxyKind::Ssh);
     }
 
     #[test]

@@ -1,6 +1,9 @@
-use crate::config::TunnelConfig;
+use crate::config::{ProxyKind, TunnelConfig};
 
 pub fn build_background_args(config: &TunnelConfig) -> Vec<String> {
+    if config.proxy == ProxyKind::JumpServer {
+        return build_jumpserver_args(config);
+    }
     let mut args = vec![
         "-N".to_string(),
         "-o".to_string(),
@@ -29,6 +32,37 @@ pub fn build_background_args(config: &TunnelConfig) -> Vec<String> {
     args
 }
 
+/// JumpServer KoKo direct asset login. The target asset's SSH port and private
+/// key are managed by JumpServer, so we connect to KoKo's SSH port (`jump_port`,
+/// usually 2222) and encode the asset routing into the SSH destination.
+/// Local port forwarding requires `ENABLE_LOCAL_PORT_FORWARD=true` on KoKo.
+pub fn build_jumpserver_args(config: &TunnelConfig) -> Vec<String> {
+    let mut args = vec![
+        "-N".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=30".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+        "-L".to_string(),
+        format!(
+            "{}:{}:{}:{}",
+            config.local_host, config.local_port, config.remote_host, config.remote_port
+        ),
+        "-p".to_string(),
+        config.jump_port.to_string(),
+        format!(
+            "{}#{}#{}@{}",
+            config.jump_user, config.target_user, config.target_host, config.jump_host
+        ),
+    ];
+    args.extend(config.extra_args.iter().cloned());
+    args
+}
+
 pub fn build_terminal_ssh_args(config: &TunnelConfig) -> Vec<String> {
     let mut args = build_background_args(config);
     if let Some(pos) = args.windows(2).position(|w| w == ["-o", "BatchMode=yes"]) {
@@ -46,6 +80,7 @@ mod tests {
             id: "prod-mysql".into(),
             name: "生产 MySQL".into(),
             mode: TunnelMode::Background,
+            proxy: crate::config::ProxyKind::Ssh,
             local_host: "127.0.0.1".into(),
             local_port: 13306,
             jump_host: "jump.example.com".into(),
@@ -106,6 +141,43 @@ mod tests {
             args.iter()
                 .all(|arg| !arg.to_lowercase().contains("secret"))
         );
+    }
+
+    #[test]
+    fn jumpserver_args_encode_asset_and_use_koko_port() {
+        let mut cfg = sample_config();
+        cfg.proxy = crate::config::ProxyKind::JumpServer;
+        cfg.jump_host = "js.example.com".into();
+        cfg.jump_port = 2222;
+        cfg.jump_user = "alice".into();
+        cfg.target_host = "10.0.0.5".into();
+        cfg.target_port = 0;
+        cfg.target_user = "root".into();
+        cfg.extra_args = vec!["-v".into()];
+        let args = super::build_background_args(&cfg);
+        assert_eq!(
+            args,
+            vec![
+                "-N",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-L",
+                "127.0.0.1:13306:127.0.0.1:3306",
+                "-p",
+                "2222",
+                "alice#root#10.0.0.5@js.example.com",
+                "-v",
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "-J"));
+        let terminal_args = super::build_terminal_ssh_args(&cfg);
+        assert!(!terminal_args.iter().any(|a| a == "BatchMode=yes"));
     }
 
     #[test]

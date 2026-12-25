@@ -319,6 +319,7 @@ mod tests {
             id: "test-tunnel".into(),
             name: "fake ssh".into(),
             mode: TunnelMode::Background,
+            proxy: crate::config::ProxyKind::Ssh,
             local_host: "127.0.0.1".into(),
             local_port: port,
             jump_host: "jump.example.com".into(),
