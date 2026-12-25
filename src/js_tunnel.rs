@@ -8,6 +8,7 @@
 
 use crate::config::TunnelConfig;
 use crate::jumpserver::{ConnectToken, JumpServerApiConfig, expire_connection_token};
+use russh::ChannelMsg;
 use russh::Disconnect;
 use russh::client::{self, Config, Handle};
 use russh::keys::PublicKeyOrCertificate;
@@ -24,6 +25,7 @@ use tokio::sync::watch;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LOG_LINES: usize = 500;
+const SHELL_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 struct TokenHandler;
 
@@ -46,6 +48,83 @@ fn push_log(log: &Arc<Mutex<VecDeque<String>>>, line: impl Into<String>) {
     guard.push_back(line.into());
 }
 
+/// KoKo writes human-readable errors into the shell channel when it refuses to
+/// enter tunnel mode (`No support vscode like requested.`,
+/// `not ssh asset connection token`, ...). Convert them into actionable errors
+/// instead of letting the user hit a bare `AdministrativelyProhibited` later.
+fn classify_shell_rejection(text: &str, closed: bool) -> Result<(), String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("no support vscode like requested") {
+        return Err(
+            "JumpServer 服务端未开启 KoKo 端口转发：请在服务器 /opt/jumpserver/config/config.txt 添加 ENABLE_LOCAL_PORT_FORWARD=true 与 ENABLE_VSCODE_SUPPORT=true，执行 ./jmsctl restart，并用 docker exec jms_koko env 确认两项都已生效".into(),
+        );
+    }
+    if lower.contains("not ssh asset connection token") {
+        return Err(
+            "连接令牌不是 SSH 资产令牌：KoKo 只能借可 SSH 的 Linux 主机做端口转发，请把「资产 IP/ID」改成 Linux/SSH 资产，数据库地址填在「远端目标」".into(),
+        );
+    }
+    if lower.contains("not found ctx id") {
+        return Err("JumpServer 未识别到连接令牌会话（not found ctx id），请重新启动隧道".into());
+    }
+    if closed {
+        if trimmed.is_empty() {
+            return Err(
+                "JumpServer 建立隧道会话后立即关闭了连接：通常是因为 KoKo 未开启 ENABLE_LOCAL_PORT_FORWARD / ENABLE_VSCODE_SUPPORT，或连接令牌无法登录目标资产".into(),
+            );
+        }
+        return Err(format!("JumpServer 拒绝建立隧道会话: {trimmed}"));
+    }
+    Ok(())
+}
+
+/// Opens the silent session channel KoKo needs before it accepts `direct-tcpip`,
+/// then watches its first output so server-side refusals surface immediately.
+async fn open_tunnel_session(
+    ssh: &Arc<Handle<TokenHandler>>,
+) -> Result<russh::Channel<client::Msg>, String> {
+    let mut shell = ssh
+        .channel_open_session()
+        .await
+        .map_err(|err| format!("打开 JumpServer 资产会话失败: {err}"))?;
+    shell
+        .request_shell(false)
+        .await
+        .map_err(|err| format!("请求 JumpServer 资产会话失败: {err}"))?;
+    let deadline = tokio::time::Instant::now() + SHELL_PROBE_TIMEOUT;
+    let mut text = String::new();
+    let mut closed = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, shell.wait()).await {
+            Err(_) => break,
+            Ok(None) => {
+                closed = true;
+                break;
+            }
+            Ok(Some(ChannelMsg::Data { data }))
+            | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                text.push_str(&String::from_utf8_lossy(&data));
+                if text.len() > 2048 {
+                    text.truncate(2048);
+                }
+                classify_shell_rejection(&text, false)?;
+            }
+            Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) => {
+                closed = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+        }
+    }
+    classify_shell_rejection(&text, closed)?;
+    Ok(shell)
+}
+
 async fn forward_one(
     ssh: Arc<Handle<TokenHandler>>,
     mut local: TcpStream,
@@ -66,7 +145,15 @@ async fn forward_one(
     {
         Ok(channel) => channel,
         Err(err) => {
-            push_log(&log, format!("打开转发通道失败: {err}"));
+            let msg = err.to_string();
+            if msg.contains("AdministrativelyProhibited") {
+                push_log(
+                    &log,
+                    "打开转发通道失败: JumpServer 拒绝端口转发（AdministrativelyProhibited），请确认服务器已开启 ENABLE_LOCAL_PORT_FORWARD 与 ENABLE_VSCODE_SUPPORT 并重启 KoKo",
+                );
+            } else {
+                push_log(&log, format!("打开转发通道失败: {err}"));
+            }
             return;
         }
     };
@@ -163,18 +250,20 @@ impl JsTokenTunnel {
                 // channel (AdministrativelyProhibited) unless `vsReq` was
                 // registered by SessionHandler -> proxyTokenInfo, which only
                 // happens after a session channel requests a shell.
-                let shell = ssh
-                    .channel_open_session()
-                    .await
-                    .map_err(|err| format!("打开 JumpServer 资产会话失败: {err}"))?;
-                shell
-                    .request_shell(false)
-                    .await
-                    .map_err(|err| format!("请求 JumpServer 资产会话失败: {err}"))?;
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                // Keep `shell` alive until the tunnel stops: dropping it closes
+                let shell = open_tunnel_session(&ssh).await?;
+                push_log(&log_result, "已建立 KoKo 隧道会话（vsReq）");
+                // Drain the shell for the tunnel's lifetime: dropping it closes
                 // the session and KoKo immediately unregisters `vsReq`.
-                let _shell = shell;
+                let (shell_closed_tx, mut shell_closed_rx) = watch::channel(false);
+                tokio::spawn(async move {
+                    let mut shell = shell;
+                    while let Some(msg) = shell.wait().await {
+                        if matches!(msg, ChannelMsg::Close | ChannelMsg::Eof) {
+                            break;
+                        }
+                    }
+                    let _ = shell_closed_tx.send(true);
+                });
                 push_log(
                     &log_result,
                     format!("本地转发已就绪 127.0.0.1:{local_port} -> {remote_host}:{remote_port}"),
@@ -185,6 +274,9 @@ impl JsTokenTunnel {
                 loop {
                     tokio::select! {
                         _ = stop_rx.changed() => break,
+                        _ = shell_closed_rx.changed() => {
+                            return Err("JumpServer 资产会话已断开（连接令牌可能已过期或权限被收回）".into());
+                        }
                         accepted = listener.accept() => {
                             let (local, peer) = match accepted {
                                 Ok(pair) => pair,
@@ -293,6 +385,8 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
     struct MockKoko {
         upstreams: Upstreams,
         session_opened: Arc<AtomicBool>,
+        shell_opened: Arc<AtomicBool>,
+        vscode_supported: bool,
     }
 
     impl server::Server for MockKoko {
@@ -325,6 +419,20 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             Ok(())
         }
 
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if self.vscode_supported {
+                self.shell_opened.store(true, Ordering::Release);
+            } else {
+                let _ = session.data(channel, "No support vscode like requested.\n");
+                let _ = session.close(channel);
+            }
+            Ok(())
+        }
+
         async fn channel_open_direct_tcpip(
             &mut self,
             channel: Channel<ServerMsg>,
@@ -335,7 +443,9 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             reply: ChannelOpenHandle,
             session: &mut Session,
         ) -> Result<(), Self::Error> {
-            if !self.session_opened.load(Ordering::Acquire) {
+            if !self.session_opened.load(Ordering::Acquire)
+                || !self.shell_opened.load(Ordering::Acquire)
+            {
                 reply
                     .reject(ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
@@ -431,6 +541,8 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             let mut handler = MockKoko {
                 upstreams: Arc::new(AsyncMutex::new(HashMap::new())),
                 session_opened: Arc::new(AtomicBool::new(false)),
+                shell_opened: Arc::new(AtomicBool::new(false)),
+                vscode_supported: true,
             };
             handler.run_on_socket(Arc::new(cfg), &socket).await.unwrap();
         });
@@ -491,6 +603,8 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             let mut handler = MockKoko {
                 upstreams: Arc::new(AsyncMutex::new(HashMap::new())),
                 session_opened: Arc::new(AtomicBool::new(false)),
+                shell_opened: Arc::new(AtomicBool::new(false)),
+                vscode_supported: true,
             };
             handler.run_on_socket(Arc::new(cfg), &socket).await.unwrap();
         });
@@ -521,5 +635,76 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             "unexpected error: {err}"
         );
         server_task.abort();
+    }
+
+    #[test]
+    fn reports_disabled_vscode_support_from_koko_shell() {
+        let ssh_port = free_port();
+        let local_port = free_port();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server_task = runtime.spawn(async move {
+            let cfg = russh::server::Config {
+                keys: vec![russh::keys::PrivateKey::from_openssh(TEST_HOST_KEY).unwrap()],
+                auth_rejection_time_initial: Some(Duration::from_millis(0)),
+                ..Default::default()
+            };
+            let socket = TcpListener::bind(("127.0.0.1", ssh_port)).await.unwrap();
+            let mut handler = MockKoko {
+                upstreams: Arc::new(AsyncMutex::new(HashMap::new())),
+                session_opened: Arc::new(AtomicBool::new(false)),
+                shell_opened: Arc::new(AtomicBool::new(false)),
+                vscode_supported: false,
+            };
+            handler.run_on_socket(Arc::new(cfg), &socket).await.unwrap();
+        });
+        let cfg = TunnelConfig {
+            id: "js-disabled".into(),
+            name: "JS 令牌隧道".into(),
+            mode: TunnelMode::Background,
+            proxy: ProxyKind::JumpServer,
+            local_host: "127.0.0.1".into(),
+            local_port,
+            jump_host: "127.0.0.1".into(),
+            jump_port: ssh_port,
+            jump_user: String::new(),
+            target_host: "asset-uuid".into(),
+            target_port: 22,
+            target_user: String::new(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 22,
+            extra_args: Vec::new(),
+        };
+        let token = ConnectToken {
+            id: "tok-1".into(),
+            value: "tok-secret".into(),
+        };
+        let err = JsTokenTunnel::start(&cfg, &token, &JumpServerApiConfig::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("ENABLE_VSCODE_SUPPORT"),
+            "unexpected error: {err}"
+        );
+        server_task.abort();
+    }
+
+    #[test]
+    fn classifies_koko_shell_rejections() {
+        assert!(
+            classify_shell_rejection("No support vscode like requested.\n", true)
+                .unwrap_err()
+                .contains("ENABLE_LOCAL_PORT_FORWARD")
+        );
+        assert!(
+            classify_shell_rejection("not ssh asset connection token", true)
+                .unwrap_err()
+                .contains("SSH 资产")
+        );
+        assert!(
+            classify_shell_rejection("Last login: Fri Dec 25\n[ec2-user@host ~]$ ", false).is_ok()
+        );
+        assert!(classify_shell_rejection("", false).is_ok());
+        assert!(classify_shell_rejection("", true).is_err());
     }
 }

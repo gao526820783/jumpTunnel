@@ -24,6 +24,16 @@ pub enum AuthStep {
     NeedOtp { seed: String, otp_url: String },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct JsAssetKind {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct JsAsset {
     pub id: String,
@@ -31,6 +41,30 @@ pub struct JsAsset {
     pub name: String,
     #[serde(default)]
     pub address: String,
+    #[serde(default)]
+    pub category: Option<JsAssetKind>,
+    #[serde(default)]
+    pub r#type: Option<JsAssetKind>,
+    #[serde(default)]
+    pub platform: Option<JsAssetKind>,
+}
+
+impl JsAsset {
+    /// KoKo's port forwarding opens an SSH client to the selected asset, so
+    /// database/Redis assets can never serve as a jump box.
+    pub fn is_ssh_host(&self) -> bool {
+        let db_category = self
+            .category
+            .as_ref()
+            .is_some_and(|c| c.value.eq_ignore_ascii_case("database"));
+        let db_type = self.r#type.as_ref().is_some_and(|t| {
+            matches!(
+                t.value.to_ascii_lowercase().as_str(),
+                "mysql" | "mariadb" | "redis" | "postgresql" | "sqlserver" | "oracle" | "mongodb"
+            )
+        });
+        !db_category && !db_type
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -774,6 +808,27 @@ mod tests {
         let account = resolve_account(&session, &base, "alice", "10.0.0.5").unwrap();
         assert_eq!(account.username, "root");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn detects_database_assets_that_cannot_serve_as_ssh_jump() {
+        let body = json!({
+            "results": [
+                { "id": "db-1", "name": "aliMysql", "address": "rds.example.com",
+                  "category": { "value": "database", "label": "Database" },
+                  "type": { "value": "mysql", "label": "MySQL" },
+                  "platform": { "name": "MySQL" } },
+                { "id": "host-1", "name": "newdata", "address": "10.0.0.5",
+                  "category": { "value": "host", "label": "Host" },
+                  "type": { "value": "linux", "label": "Linux" },
+                  "platform": { "name": "Linux" } },
+                { "id": "legacy-1", "name": "old", "address": "10.0.0.6" }
+            ]
+        });
+        let assets = parse_assets(&body);
+        assert!(!assets[0].is_ssh_host());
+        assert!(assets[1].is_ssh_host());
+        assert!(assets[2].is_ssh_host());
     }
 
     #[test]

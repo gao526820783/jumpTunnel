@@ -157,6 +157,11 @@ pub fn extra_args_from_text(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_string).collect()
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost") || h == "::1"
+}
+
 pub fn extra_args_to_text(args: &[String]) -> String {
     args.join(" ")
 }
@@ -676,7 +681,9 @@ impl JumpApp {
         self.js_mfa_seed = None;
         match jumpserver::list_assets(&session, &base_url, &username) {
             Ok(assets) => {
-                self.js_assets = assets;
+                let total = assets.len();
+                let ssh_assets: Vec<_> = assets.into_iter().filter(|a| a.is_ssh_host()).collect();
+                self.js_assets = ssh_assets;
                 self.js_session = Some(session);
                 let matched = jumpserver::pick_asset(&self.js_assets, &self.form.target_host).ok();
                 if let Some(asset) = matched {
@@ -687,7 +694,7 @@ impl JumpApp {
                     self.js_accounts.clear();
                 }
                 self.js_discovery_notice = Some(format!(
-                    "已拉取 {} 台授权资产；临时 Token 仅保存在内存中，不会写入配置文件",
+                    "已拉取 {total} 台授权资产（其中 {} 台可用于 SSH 跳板）；临时 Token 仅保存在内存中，不会写入配置文件",
                     self.js_assets.len()
                 ));
             }
@@ -714,7 +721,9 @@ impl JumpApp {
         }
         match jumpserver::list_assets_by_key(&self.js_api) {
             Ok(assets) => {
-                self.js_assets = assets;
+                let total = assets.len();
+                let ssh_assets: Vec<_> = assets.into_iter().filter(|a| a.is_ssh_host()).collect();
+                self.js_assets = ssh_assets;
                 let matched = jumpserver::pick_asset(&self.js_assets, &self.form.target_host).ok();
                 if let Some(asset) = matched {
                     self.form.target_host = asset.address.clone();
@@ -725,7 +734,7 @@ impl JumpApp {
                 }
                 if self.js_discovery_notice.is_none() {
                     self.js_discovery_notice = Some(format!(
-                        "已拉取 {} 台授权资产；启动隧道时将自动申请一次性连接令牌（免 MFA）",
+                        "已拉取 {total} 台授权资产（其中 {} 台 Linux/SSH 主机可作跳板）；数据库资产请把地址填到「远端目标」",
                         self.js_assets.len()
                     ));
                 }
@@ -778,6 +787,12 @@ impl JumpApp {
     ) -> Result<(), String> {
         let assets = jumpserver::list_assets_by_key(&self.js_api)?;
         let asset = jumpserver::pick_asset(&assets, &cfg.target_host)?;
+        if !asset.is_ssh_host() {
+            return Err(format!(
+                "资产「{}」是数据库资产，KoKo 的端口转发要求跳板资产本身支持 SSH，不能直接做隧道。请在「资产 IP/ID」改选一台 Linux/SSH 主机（如 newdata、taihu05、geili01），再把数据库地址填到「远端目标」。",
+                asset.name
+            ));
+        }
         let accounts = jumpserver::list_accounts_by_key(&self.js_api, &asset.id)?;
         let wanted = cfg.target_user.trim();
         let account = if wanted.is_empty() {
@@ -1251,7 +1266,7 @@ impl JumpApp {
                 "目标主机"
             })
             .on_hover_text(if jumpserver {
-                "JumpServer 资产列表里的服务器 IP / 名称 / ID，无需填写目标 SSH 端口"
+                "用于 SSH 跳板的资产 IP / 名称 / ID（必须是 Linux/SSH 主机，不能是 MySQL/Redis 等数据库资产）；数据库地址填在下方「远端目标」"
             } else {
                 "目标主机地址"
             });
@@ -1357,7 +1372,7 @@ impl JumpApp {
                     .map(|a| format!("{} ({})", a.name, a.address))
                     .unwrap_or_else(|| "请选择资产".into());
                 let mut pending_asset = None;
-                egui::ComboBox::from_label("资产")
+                egui::ComboBox::from_label("跳板资产（仅 Linux/SSH 主机）")
                     .selected_text(selected_text)
                     .show_ui(ui, |ui| {
                         for asset in &assets {
@@ -1416,15 +1431,23 @@ impl JumpApp {
             }
         }
         ui.horizontal(|ui| {
-            ui.label("远端目标");
+            ui.label("远端目标")
+                .on_hover_text("相对跳板资产解析的最终访问地址：要连数据库就填数据库真实地址（如 rm-xxx.mysql.rds.aliyuncs.com），不是 127.0.0.1");
             changed |= ui
                 .text_edit_singleline(&mut self.form.remote_host)
+                .on_hover_text("如 RDS 域名或内网数据库 IP；127.0.0.1 表示跳板机自己")
                 .changed();
             ui.label("端口");
             changed |= ui
                 .add(egui::DragValue::new(&mut self.form.remote_port).range(1..=65535))
                 .changed();
         });
+        if jumpserver && is_loopback_host(&self.form.remote_host) {
+            ui.colored_label(
+                egui::Color32::from_rgb(200, 120, 20),
+                "提示：远端目标是 127.0.0.1，隧道会连到跳板机自己的 3306；要访问数据库请把它改成数据库真实地址。",
+            );
+        }
         ui.horizontal(|ui| {
             ui.label("额外参数");
             changed |= ui.text_edit_singleline(&mut self.extra_args_text).changed();
