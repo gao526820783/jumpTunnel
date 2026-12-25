@@ -537,6 +537,7 @@ impl JumpApp {
     }
 
     fn save_form(&mut self) {
+        self.error = None;
         let mut form = self.form.clone();
         form.extra_args = extra_args_from_text(&self.extra_args_text);
         if let Err(err) = form.validate() {
@@ -1154,6 +1155,10 @@ impl JumpApp {
             }
             if ui.button("复制连接信息").clicked() {
                 self.copy_connection(ctx);
+            }
+            if let Some(err) = &self.error {
+                let preview: String = err.chars().take(90).collect();
+                ui.colored_label(egui::Color32::RED, preview);
             }
         });
     }

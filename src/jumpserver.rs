@@ -356,19 +356,43 @@ pub struct JumpServerApiConfig {
 }
 
 impl JumpServerApiConfig {
+    /// Accepts `jps.example.com` as `https://jps.example.com`, so users do not
+    /// have to type the scheme (a missing scheme used to fail with `builder error`).
+    pub fn normalized_base_url(&self) -> String {
+        let raw = self.base_url.trim().trim_end_matches('/');
+        if raw.is_empty() {
+            return String::new();
+        }
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw.to_string()
+        } else {
+            format!("https://{raw}")
+        }
+    }
+
+    /// Blank organization ID falls back to JumpServer's default `DEFAULT` org.
+    pub fn effective_org_id(&self) -> String {
+        let org = self.org_id.trim();
+        if org.is_empty() {
+            default_org_id()
+        } else {
+            org.to_string()
+        }
+    }
+
     pub fn is_configured(&self) -> bool {
-        !self.base_url.trim().is_empty()
+        !self.normalized_base_url().is_empty()
             && !self.key_id.trim().is_empty()
             && !self.key_secret.trim().is_empty()
     }
 
     /// Extracts the KoKo SSH host from the web base URL (e.g.
-    /// `https://js.example.com` -> `js.example.com`).
+    /// `https://js.example.com` -> `js.example.com`, `jps.example.com` -> `jps.example.com`).
     pub fn ssh_host(&self) -> Option<String> {
-        let raw = self.base_url.trim();
-        let rest = raw
+        let base = self.normalized_base_url();
+        let rest = base
             .strip_prefix("https://")
-            .or_else(|| raw.strip_prefix("http://"))?;
+            .or_else(|| base.strip_prefix("http://"))?;
         let host_port = rest.split('/').next()?;
         let host = host_port.rsplit_once(':').map_or(host_port, |(h, _)| h);
         if host.is_empty() {
@@ -467,7 +491,7 @@ fn api_request<T: DeserializeOwned>(
     if !api.is_configured() {
         return Err("请先填写 JumpServer 访问密钥（站点地址、Access Key ID 与 Secret）".into());
     }
-    let base = api.base_url.trim().trim_end_matches('/');
+    let base = api.normalized_base_url();
     let qs = query
         .iter()
         .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
@@ -478,6 +502,8 @@ fn api_request<T: DeserializeOwned>(
     } else {
         format!("{path}?{qs}")
     };
+    let url = format!("{base}{target}");
+    reqwest::Url::parse(&url).map_err(|err| format!("JumpServer 站点地址「{base}」无效: {err}"))?;
     let date = rfc1123_gmt(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -489,11 +515,11 @@ fn api_request<T: DeserializeOwned>(
         .request(
             reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|_| format!("不支持的 HTTP 方法: {method}"))?,
-            format!("{base}{target}"),
+            url,
         )
         .header("Accept", "application/json")
         .header("Date", &date)
-        .header("X-JMS-ORG", api.org_id.trim())
+        .header("X-JMS-ORG", api.effective_org_id())
         .header("Authorization", auth);
     if body.is_some() {
         req = req.header("Content-Type", "application/json");
@@ -784,7 +810,61 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(api.ssh_host().as_deref(), Some("js.company.com"));
+        assert_eq!(
+            api.normalized_base_url(),
+            "https://js.company.com:8443".to_string()
+        );
         assert!(JumpServerApiConfig::default().ssh_host().is_none());
+
+        let schemeless = JumpServerApiConfig {
+            base_url: "  jps.bms16.com/  ".into(),
+            org_id: "".into(),
+            ..Default::default()
+        };
+        assert_eq!(schemeless.normalized_base_url(), "https://jps.bms16.com");
+        assert_eq!(schemeless.ssh_host().as_deref(), Some("jps.bms16.com"));
+        assert_eq!(schemeless.effective_org_id(), default_org_id());
+        assert!(!schemeless.is_configured());
+        let mut ready = schemeless;
+        ready.key_id = "ak-1".into();
+        ready.key_secret = "sk-1".into();
+        assert!(ready.is_configured());
+    }
+
+    #[test]
+    fn api_request_uses_default_org_id_when_blank() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req.to_lowercase()
+                    .contains(&format!("x-jms-org: {}", default_org_id())),
+                "missing default org header: {req}"
+            );
+            let body = r#"{"results":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let api = JumpServerApiConfig {
+            base_url: format!("http://{addr}"),
+            key_id: "ak-1".into(),
+            key_secret: "sk-1".into(),
+            org_id: "".into(),
+        };
+        assert!(list_accounts_by_key(&api, "asset-1").unwrap().is_empty());
+        handle.join().unwrap();
     }
 
     #[test]

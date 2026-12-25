@@ -150,6 +150,10 @@ def main():
     cfg_dir = os.path.join(os.environ["APPDATA"], "jump-tunnel")
     cfg_path = os.path.join(cfg_dir, "config.toml")
     created_cfg = not os.path.exists(cfg_path)
+    original_cfg = None
+    if not created_cfg:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            original_cfg = f.read()
     os.makedirs(cfg_dir, exist_ok=True)
     with open(cfg_path, "w", encoding="utf-8") as f:
         f.write(
@@ -271,6 +275,9 @@ def main():
                 proc.wait(timeout=5)
         if created_cfg and os.path.exists(cfg_path):
             os.remove(cfg_path)
+        elif original_cfg is not None:
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(original_cfg)
         shutil.rmtree(fake_bin, ignore_errors=True)
 
 
