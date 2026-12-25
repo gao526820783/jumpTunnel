@@ -4,6 +4,7 @@ mod app;
 mod autostart;
 mod command;
 mod config;
+mod fonts;
 mod probe;
 mod process;
 mod terminal;

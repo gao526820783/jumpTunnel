@@ -341,7 +341,10 @@ pub struct JumpApp {
 }
 
 impl JumpApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        if let Some(fonts) = crate::fonts::cjk_font_definitions() {
+            cc.egui_ctx.set_fonts(fonts);
+        }
         let config_path = ConfigFile::default_path();
         let mut error = None;
         let loaded = match &config_path {
