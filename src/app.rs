@@ -418,6 +418,8 @@ impl JumpApp {
             .unwrap_or_else(|| default_form(&tunnels));
         let extra_args_text = extra_args_to_text(&form.extra_args);
         let selected = tunnels.first().map(|t| t.id.clone());
+        // An empty config starts in "new tunnel" mode so the first form can be saved.
+        let creating = tunnels.is_empty();
         // 配置中的开机自启开关为准：系统状态与配置不一致时同步系统状态。
         let autostart_enabled = loaded.autostart;
         match SystemAutoStart::new() {
@@ -447,7 +449,7 @@ impl JumpApp {
             tunnels,
             runtimes: HashMap::new(),
             selected,
-            creating: false,
+            creating,
             form,
             extra_args_text,
             form_dirty: false,
@@ -547,7 +549,8 @@ impl JumpApp {
 
         let mut new_tunnels = self.tunnels.clone();
         let mut runtime_key_change: Option<(String, String)> = None;
-        if self.creating {
+        let creating = self.creating || self.selected.is_none();
+        if creating {
             if new_tunnels.iter().any(|t| t.id == form.id) {
                 let mut n = 2;
                 while new_tunnels
@@ -1602,6 +1605,32 @@ mod tests {
         app.autostart_enabled = false;
         assert!(app.persist(app.tunnels.clone()));
         assert!(!ConfigFile::load(&path).unwrap().autostart);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_form_without_selection_creates_tunnel() {
+        let dir = std::env::temp_dir().join(format!(
+            "jump-app-save-new-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut app = app_with_tunnel(sample_config());
+        app.tunnels.clear();
+        app.selected = None;
+        app.creating = false;
+        app.config_path = Some(path.clone());
+        app.save_form();
+        assert_eq!(app.tunnels.len(), 1);
+        assert!(app.error.is_none(), "unexpected error: {:?}", app.error);
+        assert_eq!(app.notice.as_deref(), Some("配置已保存"));
+        assert_eq!(app.selected.as_deref(), Some("prod-mysql"));
+        assert_eq!(ConfigFile::load(&path).unwrap().tunnels.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
