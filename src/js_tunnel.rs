@@ -134,26 +134,44 @@ async fn forward_one(
     log: Arc<Mutex<VecDeque<String>>>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let channel = match ssh
-        .channel_open_direct_tcpip(
+    let opened = tokio::time::timeout(
+        Duration::from_secs(10),
+        ssh.channel_open_direct_tcpip(
             remote_host.clone(),
             remote_port,
             peer.ip().to_string(),
             peer.port() as u32,
-        )
-        .await
-    {
-        Ok(channel) => channel,
-        Err(err) => {
+        ),
+    )
+    .await;
+    let channel = match opened {
+        Ok(Ok(channel)) => channel,
+        Ok(Err(err)) => {
             let msg = err.to_string();
             if msg.contains("AdministrativelyProhibited") {
                 push_log(
                     &log,
                     "打开转发通道失败: JumpServer 拒绝端口转发（AdministrativelyProhibited），请确认服务器已开启 ENABLE_LOCAL_PORT_FORWARD 与 ENABLE_VSCODE_SUPPORT 并重启 KoKo",
                 );
+            } else if msg.contains("ConnectFailed") {
+                push_log(
+                    &log,
+                    format!(
+                        "跳板资产无法连接远端目标 {remote_host}:{remote_port}：请换一台能访问该地址的 Linux 资产，或检查目标安全组/白名单"
+                    ),
+                );
             } else {
                 push_log(&log, format!("打开转发通道失败: {err}"));
             }
+            return;
+        }
+        Err(_) => {
+            push_log(
+                &log,
+                format!(
+                    "连接远端目标 {remote_host}:{remote_port} 超时：跳板资产访问不到该地址，请换一台能连通的 Linux 资产，或检查安全组/白名单"
+                ),
+            );
             return;
         }
     };
@@ -687,6 +705,53 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             "unexpected error: {err}"
         );
         server_task.abort();
+    }
+
+    #[test]
+    #[ignore = "hits the real JumpServer configured in the user's config.toml"]
+    fn real_koko_forward_smoke() {
+        let path = crate::config::ConfigFile::default_path().expect("config path");
+        let file = crate::config::ConfigFile::load(&path).unwrap();
+        let cfg = file.tunnels.first().expect("tunnel").clone();
+        let api = file.jumpserver_api.clone();
+        let assets = crate::jumpserver::list_assets_by_key(&api).unwrap();
+        let asset = crate::jumpserver::pick_asset(&assets, &cfg.target_host).unwrap();
+        let accounts = crate::jumpserver::list_accounts_by_key(&api, &asset.id).unwrap();
+        let account = accounts
+            .iter()
+            .find(|a| a.username == cfg.target_user || a.alias == cfg.target_user)
+            .expect("account");
+        let alias = if account.alias.is_empty() {
+            account.username.clone()
+        } else {
+            account.alias.clone()
+        };
+        let token = crate::jumpserver::create_connection_token(&api, &asset.id, &alias).unwrap();
+        let mut tunnel = JsTokenTunnel::start(&cfg, &token, &api).unwrap();
+        for line in tunnel.logs() {
+            println!("LOG: {line}");
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut received = 0usize;
+        rt.block_on(async {
+            let mut sock = TcpStream::connect((cfg.local_host.as_str(), cfg.local_port))
+                .await
+                .unwrap();
+            let mut buf = vec![0u8; 256];
+            match tokio::time::timeout(Duration::from_secs(8), sock.read(&mut buf)).await {
+                Ok(Ok(n)) => received = n,
+                Ok(Err(e)) => println!("READ ERR: {e}"),
+                Err(_) => println!("READ TIMEOUT"),
+            }
+        });
+        for line in tunnel.logs() {
+            println!("LOG2: {line}");
+        }
+        tunnel.stop().unwrap();
+        assert!(received > 0, "no bytes received through the real tunnel");
     }
 
     #[test]
