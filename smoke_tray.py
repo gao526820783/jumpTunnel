@@ -134,13 +134,14 @@ def read_menu(tray_hwnd):
     return items
 
 
-def fire_menu(tray_hwnd, base_id, predicate, description, max_rebuilds=6):
+def fire_menu(tray_hwnd, base_id, predicate, description, max_rebuilds=12):
     """按菜单重建步长探测目标菜单项 ID，直到出现可观测副作用。"""
     for k in range(max_rebuilds):
         mid = base_id + k * ID_STRIDE
         u.PostMessageW(tray_hwnd, WM_COMMAND, mid, 0)
         if wait_for(predicate, timeout=1.2):
             return mid
+        time.sleep(0.2)
     raise AssertionError(f"托盘菜单事件未生效: {description}")
 
 
