@@ -792,13 +792,7 @@ impl JumpApp {
         cfg: &TunnelConfig,
     ) -> Result<(), String> {
         let assets = jumpserver::list_assets_by_key(&self.js_api)?;
-        let asset = jumpserver::pick_asset(&assets, &cfg.target_host)?;
-        if !asset.is_ssh_host() {
-            return Err(format!(
-                "资产「{}」是数据库资产，KoKo 的端口转发要求跳板资产本身支持 SSH，不能直接做隧道。请在「资产 IP/ID」改选一台 Linux/SSH 主机（如 newdata、taihu05、geili01），再把数据库地址填到「远端目标」。",
-                asset.name
-            ));
-        }
+        let asset = jumpserver::pick_ssh_asset(&assets, &cfg.target_host)?;
         let accounts = jumpserver::list_accounts_by_key(&self.js_api, &asset.id)?;
         let wanted = cfg.target_user.trim();
         let account = if wanted.is_empty() {

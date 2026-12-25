@@ -381,6 +381,30 @@ pub fn pick_asset(assets: &[JsAsset], query: &str) -> Result<JsAsset, String> {
     }
 }
 
+/// Picks an SSH-capable jump host. Database assets are skipped so that a
+/// database sharing the same address as a Linux host (e.g. `masterSqlRead`
+/// and `newdata` both at 172.31.33.239) never shadows the jump host.
+pub fn pick_ssh_asset(assets: &[JsAsset], query: &str) -> Result<JsAsset, String> {
+    let ssh: Vec<JsAsset> = assets.iter().filter(|a| a.is_ssh_host()).cloned().collect();
+    match pick_asset(&ssh, query) {
+        Ok(asset) => Ok(asset),
+        Err(err) => {
+            let q = query.trim();
+            if let Some(db) = assets
+                .iter()
+                .find(|a| a.is_database() && (a.id == q || a.address == q || a.name == q))
+            {
+                Err(format!(
+                    "资产「{}」是数据库资产，KoKo 的端口转发要求跳板资产本身支持 SSH，不能直接做隧道。请在「资产 IP/ID」改选一台 Linux/SSH 主机（如 newdata、taihu05、geili01），再把数据库地址填到「远端目标」。",
+                    db.name
+                ))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Resolves a single usable system account when `target_user` is blank.
 pub fn resolve_account(
     session: &AuthSession,
@@ -881,6 +905,25 @@ mod tests {
         assert!(assets[1].is_ssh_host());
         assert!(assets[2].is_ssh_host());
         assert!(!assets[2].is_database());
+    }
+
+    #[test]
+    fn pick_ssh_asset_skips_database_with_same_address() {
+        let body = json!({
+            "results": [
+                { "id": "db-1", "name": "masterSqlRead", "address": "172.31.33.239",
+                  "category": { "value": "database", "label": "Database" },
+                  "type": { "value": "mysql", "label": "MySQL" } },
+                { "id": "host-1", "name": "newdata", "address": "172.31.33.239",
+                  "category": { "value": "host", "label": "Host" },
+                  "type": { "value": "linux", "label": "Linux" } }
+            ]
+        });
+        let assets = parse_assets(&body);
+        let picked = pick_ssh_asset(&assets, "172.31.33.239").unwrap();
+        assert_eq!(picked.name, "newdata");
+        let err = pick_ssh_asset(&assets, "masterSqlRead").unwrap_err();
+        assert!(err.contains("数据库资产"), "unexpected error: {err}");
     }
 
     #[test]
