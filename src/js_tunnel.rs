@@ -2,7 +2,9 @@
 //! connection token. Using russh avoids spawning an external ssh/plink process
 //! or terminal, so the user never types a JumpServer password or MFA code per
 //! database. Each local TCP connection opens its own `direct-tcpip` channel
-//! over the same authenticated SSH session (KoKo's `vsReq` path).
+//! over the same authenticated SSH session (KoKo's `vsReq` path). KoKo only
+//! registers `vsReq` after a session channel requests a shell, so a silent
+//! session channel is kept alive for the tunnel's lifetime.
 
 use crate::config::TunnelConfig;
 use crate::jumpserver::{ConnectToken, JumpServerApiConfig, expire_connection_token};
@@ -157,6 +159,22 @@ impl JsTokenTunnel {
                     .await
                     .map_err(|err| format!("监听本地端口 {local_port} 失败: {err}"))?;
                 let ssh = Arc::new(ssh);
+                // KoKo's DirectTCPIPChannelHandler rejects every direct-tcpip
+                // channel (AdministrativelyProhibited) unless `vsReq` was
+                // registered by SessionHandler -> proxyTokenInfo, which only
+                // happens after a session channel requests a shell.
+                let shell = ssh
+                    .channel_open_session()
+                    .await
+                    .map_err(|err| format!("打开 JumpServer 资产会话失败: {err}"))?;
+                shell
+                    .request_shell(false)
+                    .await
+                    .map_err(|err| format!("请求 JumpServer 资产会话失败: {err}"))?;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                // Keep `shell` alive until the tunnel stops: dropping it closes
+                // the session and KoKo immediately unregisters `vsReq`.
+                let _shell = shell;
                 push_log(
                     &log_result,
                     format!("本地转发已就绪 127.0.0.1:{local_port} -> {remote_host}:{remote_port}"),
@@ -255,7 +273,7 @@ mod tests {
     use super::*;
     use crate::config::{ProxyKind, TunnelMode};
     use russh::server::{self, Auth, ChannelOpenHandle, Msg as ServerMsg, Server as _, Session};
-    use russh::{Channel, ChannelId};
+    use russh::{Channel, ChannelId, ChannelOpenFailure};
     use std::collections::HashMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -274,6 +292,7 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
     #[derive(Clone)]
     struct MockKoko {
         upstreams: Upstreams,
+        session_opened: Arc<AtomicBool>,
     }
 
     impl server::Server for MockKoko {
@@ -295,6 +314,17 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             }
         }
 
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<ServerMsg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.session_opened.store(true, Ordering::Release);
+            reply.accept().await;
+            Ok(())
+        }
+
         async fn channel_open_direct_tcpip(
             &mut self,
             channel: Channel<ServerMsg>,
@@ -305,6 +335,12 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             reply: ChannelOpenHandle,
             session: &mut Session,
         ) -> Result<(), Self::Error> {
+            if !self.session_opened.load(Ordering::Acquire) {
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
             let upstream = TcpStream::connect((host, port as u16))
                 .await
                 .map_err(|_| russh::Error::Disconnect)?;
@@ -394,6 +430,7 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             let socket = TcpListener::bind(("127.0.0.1", ssh_port)).await.unwrap();
             let mut handler = MockKoko {
                 upstreams: Arc::new(AsyncMutex::new(HashMap::new())),
+                session_opened: Arc::new(AtomicBool::new(false)),
             };
             handler.run_on_socket(Arc::new(cfg), &socket).await.unwrap();
         });
@@ -453,6 +490,7 @@ AAAEAiyfi0/f5XE6w8xM+AfMTPXz/IS0DikYL8HVJL40ty1UM4dl0uv7jE1mmJzzzAnS5W
             let socket = TcpListener::bind(("127.0.0.1", ssh_port)).await.unwrap();
             let mut handler = MockKoko {
                 upstreams: Arc::new(AsyncMutex::new(HashMap::new())),
+                session_opened: Arc::new(AtomicBool::new(false)),
             };
             handler.run_on_socket(Arc::new(cfg), &socket).await.unwrap();
         });
