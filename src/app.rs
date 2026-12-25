@@ -2,6 +2,7 @@ use eframe::egui;
 
 use crate::autostart::{SystemAutoStart, sync_autostart};
 use crate::config::{ConfigFile, ProxyKind, TunnelConfig, TunnelMode};
+use crate::jumpserver::{self, AuthStep, JsAccount, JsAsset, JumpServerApiConfig};
 use crate::probe;
 use crate::process::{SystemSpawner, TunnelHandle};
 use crate::terminal::{
@@ -363,6 +364,17 @@ pub struct JumpApp {
     #[cfg(windows)]
     main_hwnd: Option<isize>,
     quitting: bool,
+    // JumpServer Access Key (persisted in config.toml) for token-based tunnels.
+    js_api: JumpServerApiConfig,
+    // JumpServer password/MFA discovery state: strictly in-memory, never saved.
+    js_password: String,
+    js_otp: String,
+    js_mfa_seed: Option<(String, String)>,
+    js_session: Option<jumpserver::AuthSession>,
+    js_assets: Vec<JsAsset>,
+    js_accounts: Vec<JsAccount>,
+    js_discovery_error: Option<String>,
+    js_discovery_notice: Option<String>,
 }
 
 impl JumpApp {
@@ -380,6 +392,7 @@ impl JumpApp {
                     ConfigFile {
                         version: 1,
                         autostart: false,
+                        jumpserver_api: JumpServerApiConfig::default(),
                         tunnels: Vec::new(),
                     }
                 }
@@ -389,6 +402,7 @@ impl JumpApp {
                 ConfigFile {
                     version: 1,
                     autostart: false,
+                    jumpserver_api: JumpServerApiConfig::default(),
                     tunnels: Vec::new(),
                 }
             }
@@ -396,6 +410,7 @@ impl JumpApp {
         if !ssh_available() {
             append_error(&mut error, "未检测到 ssh，请安装 OpenSSH Client".into());
         }
+        let js_api = loaded.jumpserver_api.clone();
         let tunnels = loaded.tunnels;
         let form = tunnels
             .first()
@@ -446,6 +461,15 @@ impl JumpApp {
             #[cfg(windows)]
             main_hwnd: None,
             quitting: false,
+            js_api,
+            js_password: String::new(),
+            js_otp: String::new(),
+            js_mfa_seed: None,
+            js_session: None,
+            js_assets: Vec::new(),
+            js_accounts: Vec::new(),
+            js_discovery_error: None,
+            js_discovery_notice: None,
         }
     }
 
@@ -497,6 +521,7 @@ impl JumpApp {
         let file = ConfigFile {
             version: 1,
             autostart: self.autostart_enabled,
+            jumpserver_api: self.js_api.clone(),
             tunnels: tunnels.clone(),
         };
         match file.save(path) {
@@ -591,8 +616,248 @@ impl JumpApp {
         self.notice = Some("隧道已删除".into());
     }
 
+    fn js_base_url(&self) -> String {
+        jumpserver::api_base_from_host(&self.form.jump_host)
+    }
+
+    fn js_discover(&mut self, with_otp: bool) {
+        if self.form.proxy != ProxyKind::JumpServer {
+            return;
+        }
+        let base_url = self.js_base_url();
+        let username = self.form.jump_user.trim().to_string();
+        if username.is_empty() {
+            self.js_discovery_error = Some("请先填写「JS 登录用户」".into());
+            return;
+        }
+        self.js_discovery_error = None;
+        self.js_discovery_notice = None;
+        let result = if with_otp {
+            let Some((seed, otp_url)) = self.js_mfa_seed.clone() else {
+                return;
+            };
+            let otp = self.js_otp.trim().to_string();
+            if otp.is_empty() {
+                self.js_discovery_error = Some("请输入 6 位 MFA 动态验证码".into());
+                return;
+            }
+            self.js_otp.clear();
+            jumpserver::login_with_otp(&base_url, &seed, &otp_url, &otp)
+        } else {
+            let password = self.js_password.clone();
+            if password.is_empty() {
+                self.js_discovery_error = Some("请输入 JumpServer 登录密码".into());
+                return;
+            }
+            self.js_password.clear();
+            match jumpserver::login(&base_url, &username, &password) {
+                Ok(AuthStep::Done(session)) => Ok(session),
+                Ok(AuthStep::NeedOtp { seed, otp_url }) => {
+                    self.js_mfa_seed = Some((seed, otp_url));
+                    self.js_discovery_notice =
+                        Some("需要 MFA 二次验证：请输入动态码后点「验证 MFA 并拉取资产」".into());
+                    return;
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        let session = match result {
+            Ok(session) => session,
+            Err(err) => {
+                self.js_discovery_error = Some(err);
+                return;
+            }
+        };
+        self.js_mfa_seed = None;
+        match jumpserver::list_assets(&session, &base_url, &username) {
+            Ok(assets) => {
+                self.js_assets = assets;
+                self.js_session = Some(session);
+                let matched = jumpserver::pick_asset(&self.js_assets, &self.form.target_host).ok();
+                if let Some(asset) = matched {
+                    self.form.target_host = asset.address.clone();
+                    self.form_dirty = true;
+                    self.js_load_accounts(&asset.id);
+                } else {
+                    self.js_accounts.clear();
+                }
+                self.js_discovery_notice = Some(format!(
+                    "已拉取 {} 台授权资产；临时 Token 仅保存在内存中，不会写入配置文件",
+                    self.js_assets.len()
+                ));
+            }
+            Err(err) => self.js_discovery_error = Some(err),
+        }
+    }
+
+    /// Discovers assets and system accounts using the configured Access Key.
+    /// No JumpServer password or MFA is required, and no token is persisted.
+    fn js_discover_by_key(&mut self) {
+        if !self.js_api.is_configured() {
+            self.js_discovery_error =
+                Some("请先填写 JumpServer 站点地址、Access Key ID 与 Secret".into());
+            return;
+        }
+        self.js_discovery_error = None;
+        self.js_discovery_notice = None;
+        self.js_session = None;
+        if let Some(host) = self.js_api.ssh_host()
+            && self.form.jump_host.trim() != host
+        {
+            self.form.jump_host = host;
+            self.form_dirty = true;
+        }
+        match jumpserver::list_assets_by_key(&self.js_api) {
+            Ok(assets) => {
+                self.js_assets = assets;
+                let matched = jumpserver::pick_asset(&self.js_assets, &self.form.target_host).ok();
+                if let Some(asset) = matched {
+                    self.form.target_host = asset.address.clone();
+                    self.form_dirty = true;
+                    self.js_load_accounts(&asset.id);
+                } else {
+                    self.js_accounts.clear();
+                }
+                if self.js_discovery_notice.is_none() {
+                    self.js_discovery_notice = Some(format!(
+                        "已拉取 {} 台授权资产；启动隧道时将自动申请一次性连接令牌（免 MFA）",
+                        self.js_assets.len()
+                    ));
+                }
+            }
+            Err(err) => self.js_discovery_error = Some(err),
+        }
+    }
+
+    fn js_load_accounts(&mut self, asset_id: &str) {
+        self.js_discovery_error = None;
+        let result = if self.js_api.is_configured() {
+            jumpserver::list_accounts_by_key(&self.js_api, asset_id)
+        } else {
+            let Some(session) = self.js_session.clone() else {
+                return;
+            };
+            let base_url = jumpserver::api_base_from_host(&self.form.jump_host);
+            let username = self.form.jump_user.clone();
+            jumpserver::list_accounts(&session, &base_url, &username, asset_id)
+        };
+        match result {
+            Ok(accounts) => {
+                self.js_accounts = accounts;
+                match self.js_accounts.len() {
+                    1 => {
+                        self.form.target_user = self.js_accounts[0].username.clone();
+                        self.form_dirty = true;
+                        self.js_discovery_notice = Some(format!(
+                            "已自动识别资产系统用户：{}（无需手填）",
+                            self.form.target_user
+                        ));
+                    }
+                    0 => self.js_discovery_error = Some("该资产没有可用的自动登录系统用户".into()),
+                    _ => {
+                        self.js_discovery_notice =
+                            Some("该资产有多个系统用户，请在下拉列表中选择".into())
+                    }
+                }
+            }
+            Err(err) => self.js_discovery_error = Some(err),
+        }
+    }
+
+    /// Starts a JumpServer tunnel using a one-shot connection token obtained
+    /// with the user's Access Key. No password, MFA or external ssh is needed.
+    fn start_jumpserver_token_tunnel(
+        &mut self,
+        id: &str,
+        cfg: &TunnelConfig,
+    ) -> Result<(), String> {
+        let assets = jumpserver::list_assets_by_key(&self.js_api)?;
+        let asset = jumpserver::pick_asset(&assets, &cfg.target_host)?;
+        let accounts = jumpserver::list_accounts_by_key(&self.js_api, &asset.id)?;
+        let wanted = cfg.target_user.trim();
+        let account = if wanted.is_empty() {
+            match accounts.len() {
+                1 => accounts.into_iter().next().expect("length checked"),
+                0 => return Err(format!("资产「{}」没有可用的自动登录系统用户", asset.name)),
+                _ => {
+                    return Err(format!(
+                        "资产「{}」有多个系统用户（{}），请在表单中选择",
+                        asset.name,
+                        accounts
+                            .iter()
+                            .map(|a| a.username.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ));
+                }
+            }
+        } else {
+            accounts
+                .into_iter()
+                .find(|a| a.username == wanted || a.alias == wanted)
+                .ok_or_else(|| format!("资产「{}」上没有系统用户「{wanted}」", asset.name))?
+        };
+        let alias = if account.alias.is_empty() {
+            account.username.clone()
+        } else {
+            account.alias
+        };
+        let token = jumpserver::create_connection_token(&self.js_api, &asset.id, &alias)?;
+        match TunnelHandle::start_js_token(cfg, &token, &self.js_api) {
+            Ok(handle) => {
+                let rt = self
+                    .runtimes
+                    .entry(id.to_string())
+                    .or_insert_with(TunnelRuntime::new);
+                rt.handle = Some(handle);
+                rt.terminal_mode = false;
+                rt.status = TunnelStatus::Starting;
+                rt.logs = vec![format!(
+                    "已通过访问密钥申请连接令牌 {}（免 MFA，资产：{}，系统用户：{}）",
+                    token.id, asset.name, account.username
+                )];
+                rt.last_poll = None;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = jumpserver::expire_connection_token(&self.js_api, &token.id);
+                Err(format!("启动「{}」失败: {err}", cfg.name))
+            }
+        }
+    }
+
+    /// Resolves a blank JumpServer asset account at launch time using the
+    /// in-memory session, so the user never has to type it manually.
+    fn resolve_launch_config(&mut self, cfg: &mut TunnelConfig) -> bool {
+        if cfg.proxy != ProxyKind::JumpServer
+            || self.js_api.is_configured()
+            || !cfg.target_user.trim().is_empty()
+        {
+            return true;
+        }
+        let Some(session) = self.js_session.clone() else {
+            self.error =
+                Some("请先在「自动获取资产与系统用户」中登录拉取，或手填资产系统用户".into());
+            return false;
+        };
+        let base_url = jumpserver::api_base_from_host(&cfg.jump_host);
+        match jumpserver::resolve_account(&session, &base_url, &cfg.jump_user, &cfg.target_host) {
+            Ok(account) => {
+                cfg.target_user = account.username.clone();
+                self.form.target_user = account.username;
+                self.form_dirty = true;
+                true
+            }
+            Err(err) => {
+                self.error = Some(format!("自动识别资产系统用户失败: {err}"));
+                false
+            }
+        }
+    }
+
     fn start_tunnel(&mut self, id: &str) {
-        let Some(cfg) = self.tunnels.iter().find(|t| t.id == id).cloned() else {
+        let Some(mut cfg) = self.tunnels.iter().find(|t| t.id == id).cloned() else {
             return;
         };
         if self
@@ -606,6 +871,15 @@ impl JumpApp {
         self.error = None;
         if let Err(err) = cfg.validate() {
             self.error = Some(format!("配置校验失败: {err}"));
+            return;
+        }
+        if cfg.proxy == ProxyKind::JumpServer && self.js_api.is_configured() {
+            if let Err(err) = self.start_jumpserver_token_tunnel(id, &cfg) {
+                self.error = Some(err);
+            }
+            return;
+        }
+        if !self.resolve_launch_config(&mut cfg) {
             return;
         }
         let result: Result<(), String> = match cfg.mode {
@@ -641,10 +915,12 @@ impl JumpApp {
     }
 
     fn stop_tunnel(&mut self, id: &str) {
-        let Some(cfg) = self.tunnels.iter().find(|t| t.id == id).cloned() else {
+        if !self.tunnels.iter().any(|t| t.id == id) {
             return;
-        };
-        if cfg.mode == TunnelMode::Terminal {
+        }
+        // Access Key tunnels are always in-process (background) even when the
+        // saved config still says "terminal" for the password/MFA fallback.
+        if self.runtimes.get(id).is_some_and(|rt| rt.terminal_mode) {
             let note = "已清除 GUI 状态；外部终端需用户自行 Ctrl+C 停止";
             if let Some(rt) = self.runtimes.get_mut(id) {
                 rt.status = TunnelStatus::Stopped;
@@ -698,6 +974,7 @@ impl JumpApp {
                     let file = ConfigFile {
                         version: 1,
                         autostart: enabled,
+                        jumpserver_api: self.js_api.clone(),
                         tunnels: self.tunnels.clone(),
                     };
                     if let Err(err) = file.save(path) {
@@ -982,7 +1259,7 @@ impl JumpApp {
                 "用户"
             })
             .on_hover_text(if jumpserver {
-                "JumpServer 为该资产授权的系统用户（如 root / deploy），RSA 证书由 JumpServer 托管"
+                "JumpServer 为该资产授权的系统用户（如 root / deploy）；不知道就点上方「登录并拉取资产」自动识别，留空也可在启动时自动解析"
             } else {
                 "目标主机 SSH 登录用户名"
             });
@@ -991,14 +1268,141 @@ impl JumpApp {
                 .changed();
         });
         if jumpserver {
-            ui.colored_label(
-                egui::Color32::from_rgb(40, 100, 180),
-                "登录名将拼成「JS 登录用户#资产系统用户#资产 IP/ID」；资产端口与证书由 JumpServer 托管。",
+            ui.separator();
+            let api_before = self.js_api.clone();
+            ui.collapsing("访问密钥（推荐：免 MFA、自动识别系统用户）", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("站点地址")
+                        .on_hover_text("JumpServer 网页地址，如 https://js.company.com");
+                    ui.text_edit_singleline(&mut self.js_api.base_url);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Access Key ID");
+                    ui.text_edit_singleline(&mut self.js_api.key_id);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Access Key Secret");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.js_api.key_secret).password(true),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("组织 ID")
+                        .on_hover_text("默认 DEFAULT 组织；多组织时可从浏览器 F12 请求头 X-JMS-ORG 获取");
+                    ui.text_edit_singleline(&mut self.js_api.org_id);
+                });
+                if ui.button("用访问密钥拉取资产").clicked() {
+                    self.js_discover_by_key();
+                }
+                ui.label("密钥仅保存在本机 config.toml；启动隧道时自动申请一次性连接令牌，无需密码与 MFA。");
+            });
+            if self.js_api != api_before {
+                self.persist(self.tunnels.clone());
+            }
+            ui.collapsing(
+                "密码 + MFA 查询（兜底，不配访问密钥时使用）",
+                |ui| {
+                    ui.label(format!("JumpServer 网页地址：{}", self.js_base_url()));
+                    ui.horizontal(|ui| {
+                        ui.label("登录密码")
+                            .on_hover_text("仅用于换取临时 Token 查询资产，不写入配置文件");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.js_password)
+                                .password(true)
+                                .hint_text("JumpServer 登录密码"),
+                        );
+                    });
+                    if self.js_mfa_seed.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label("MFA 动态码");
+                            changed |= ui.text_edit_singleline(&mut self.js_otp).changed();
+                            if ui.button("验证 MFA 并拉取资产").clicked() {
+                                self.js_discover(true);
+                            }
+                        });
+                    } else if ui.button("登录并拉取资产").clicked() {
+                        self.js_discover(false);
+                    }
+                    ui.label("密码与临时 Token 仅保存在本次运行内存中，重启应用即清除。");
+                },
             );
-            ui.colored_label(
-                egui::Color32::from_rgb(40, 100, 180),
-                "服务端需开启 ENABLE_LOCAL_PORT_FORWARD；需要 MFA/验证码请选择「终端」模式。",
-            );
+            if let Some(err) = &self.js_discovery_error {
+                ui.colored_label(egui::Color32::from_rgb(190, 50, 50), err);
+            }
+            if let Some(notice) = &self.js_discovery_notice {
+                ui.colored_label(egui::Color32::from_rgb(40, 120, 60), notice);
+            }
+            if !self.js_assets.is_empty() {
+                let assets = self.js_assets.clone();
+                let current = self.form.target_host.trim().to_string();
+                let selected = assets
+                    .iter()
+                    .find(|a| a.id == current || a.address == current || a.name == current)
+                    .map(|a| a.id.clone())
+                    .unwrap_or_default();
+                let selected_text = assets
+                    .iter()
+                    .find(|a| a.id == selected)
+                    .map(|a| format!("{} ({})", a.name, a.address))
+                    .unwrap_or_else(|| "请选择资产".into());
+                let mut pending_asset = None;
+                egui::ComboBox::from_label("资产")
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        for asset in &assets {
+                            let label = format!("{} ({})", asset.name, asset.address);
+                            if ui.selectable_label(selected == asset.id, label).clicked() {
+                                self.form.target_host = asset.address.clone();
+                                self.form_dirty = true;
+                                pending_asset = Some(asset.id.clone());
+                            }
+                        }
+                    });
+                if let Some(asset_id) = pending_asset {
+                    self.js_load_accounts(&asset_id);
+                }
+            }
+            if self.js_accounts.len() > 1 {
+                let accounts = self.js_accounts.clone();
+                let current = self.form.target_user.clone();
+                egui::ComboBox::from_label("资产系统用户")
+                    .selected_text(if current.is_empty() {
+                        "请选择系统用户".to_string()
+                    } else {
+                        current.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        for account in &accounts {
+                            let label = if account.alias.is_empty() {
+                                account.username.clone()
+                            } else {
+                                format!("{} ({})", account.username, account.alias)
+                            };
+                            if ui
+                                .selectable_label(current == account.username, label)
+                                .clicked()
+                            {
+                                self.form.target_user = account.username.clone();
+                                self.form_dirty = true;
+                            }
+                        }
+                    });
+            }
+            if self.js_api.is_configured() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(40, 120, 60),
+                    "已启用访问密钥：启动隧道自动申请一次性连接令牌，无需密码与 MFA；服务端需开启 ENABLE_LOCAL_PORT_FORWARD 与 ENABLE_VSCODE_SUPPORT。",
+                );
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(40, 100, 180),
+                    "登录名将拼成「JS 登录用户#资产系统用户#资产 IP/ID」；资产端口与证书由 JumpServer 托管。",
+                );
+                ui.colored_label(
+                    egui::Color32::from_rgb(40, 100, 180),
+                    "服务端需开启 ENABLE_LOCAL_PORT_FORWARD；需要 MFA/验证码请选择「终端」模式。",
+                );
+            }
         }
         ui.horizontal(|ui| {
             ui.label("远端目标");
@@ -1099,6 +1503,7 @@ impl eframe::App for JumpApp {
 mod tests {
     use super::TunnelStatus;
     use crate::config::{ConfigFile, ProxyKind, TunnelConfig, TunnelMode};
+    use crate::jumpserver::JumpServerApiConfig;
 
     fn sample_config() -> TunnelConfig {
         TunnelConfig {
@@ -1140,6 +1545,15 @@ mod tests {
             #[cfg(windows)]
             main_hwnd: None,
             quitting: false,
+            js_api: JumpServerApiConfig::default(),
+            js_password: String::new(),
+            js_otp: String::new(),
+            js_mfa_seed: None,
+            js_session: None,
+            js_assets: Vec::new(),
+            js_accounts: Vec::new(),
+            js_discovery_error: None,
+            js_discovery_notice: None,
         }
     }
 

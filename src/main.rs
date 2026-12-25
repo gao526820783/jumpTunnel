@@ -5,6 +5,8 @@ mod autostart;
 mod command;
 mod config;
 mod fonts;
+mod js_tunnel;
+mod jumpserver;
 mod probe;
 mod process;
 mod terminal;

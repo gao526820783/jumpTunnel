@@ -1,5 +1,7 @@
 use crate::command::build_background_args;
 use crate::config::TunnelConfig;
+use crate::js_tunnel::JsTokenTunnel;
+use crate::jumpserver::{ConnectToken, JumpServerApiConfig};
 use crate::probe;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read};
@@ -41,11 +43,29 @@ impl SshSpawner for SystemSpawner {
 
 #[derive(Debug)]
 pub struct TunnelHandle {
-    child: Child,
+    backend: TunnelBackend,
     log: Arc<Mutex<VecDeque<String>>>,
 }
 
+#[derive(Debug)]
+enum TunnelBackend {
+    Child(Child),
+    Token(JsTokenTunnel),
+}
+
 impl TunnelHandle {
+    pub fn start_js_token(
+        config: &TunnelConfig,
+        token: &ConnectToken,
+        api: &JumpServerApiConfig,
+    ) -> io::Result<Self> {
+        let tunnel = JsTokenTunnel::start(config, token, api)?;
+        Ok(Self {
+            backend: TunnelBackend::Token(tunnel),
+            log: Arc::new(Mutex::new(VecDeque::new())),
+        })
+    }
+
     pub fn start(config: &TunnelConfig, spawner: &dyn SshSpawner) -> io::Result<Self> {
         if probe::is_port_in_use(&config.local_host, config.local_port) {
             return Err(io::Error::new(
@@ -80,23 +100,32 @@ impl TunnelHandle {
             thread::sleep(Duration::from_millis(20));
         }
 
-        Ok(Self { child, log })
+        Ok(Self {
+            backend: TunnelBackend::Child(child),
+            log,
+        })
     }
 
     pub fn logs(&self) -> Vec<String> {
-        self.log.lock().unwrap().iter().cloned().collect()
+        match &self.backend {
+            TunnelBackend::Child(_) => self.log.lock().unwrap().iter().cloned().collect(),
+            TunnelBackend::Token(tunnel) => tunnel.logs(),
+        }
     }
 
-    /// Non-blocking poll for child exit, used by the GUI runtime.
-    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        self.child.try_wait()
+    /// Non-blocking poll for tunnel exit, used by the GUI runtime.
+    pub fn try_wait(&mut self) -> io::Result<Option<String>> {
+        match &mut self.backend {
+            TunnelBackend::Child(child) => Ok(child.try_wait()?.map(|status| status.to_string())),
+            TunnelBackend::Token(tunnel) => Ok(tunnel.poll_exit()),
+        }
     }
 
     /// Bounded reap of the direct child; never blocks the GUI thread forever.
-    fn wait_for_exit(&mut self, timeout: Duration) -> io::Result<bool> {
+    fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<bool> {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.child.try_wait()?.is_some() {
+            if child.try_wait()?.is_some() {
                 return Ok(true);
             }
             if Instant::now() >= deadline {
@@ -107,20 +136,26 @@ impl TunnelHandle {
     }
 
     pub fn stop(&mut self) -> io::Result<()> {
-        let pid = self.child.id();
+        let TunnelBackend::Child(child) = &mut self.backend else {
+            let TunnelBackend::Token(tunnel) = &mut self.backend else {
+                unreachable!()
+            };
+            return tunnel.stop().map_err(io::Error::other);
+        };
+        let pid = child.id();
         #[cfg(windows)]
         {
             // taskkill 可能失败（例如进程已退出），此时不能直接返回而跳过 child.wait()。
             let taskkill = Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .output();
-            if !self.wait_for_exit(Duration::from_millis(100))?
-                && let Err(err) = self.child.kill()
+            if !Self::wait_for_exit(child, Duration::from_millis(100))?
+                && let Err(err) = child.kill()
                 && err.kind() != io::ErrorKind::InvalidInput
             {
                 return Err(err);
             }
-            if !self.wait_for_exit(STOP_WAIT_TIMEOUT)? {
+            if !Self::wait_for_exit(child, STOP_WAIT_TIMEOUT)? {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("进程 {pid} 停止超时"),
@@ -129,13 +164,13 @@ impl TunnelHandle {
             if let Ok(output) = taskkill
                 && !output.status.success()
             {
-                let already_exited = self.child.try_wait()?.is_some();
+                let already_exited = child.try_wait()?.is_some();
                 if !already_exited {
                     // 进程已被 fallback kill 回收，taskkill 的失败信息仅作诊断。
                     let _ = String::from_utf8_lossy(&output.stderr);
                 }
             }
-            self.child.wait()?;
+            child.wait()?;
             Ok(())
         }
         #[cfg(unix)]
@@ -155,7 +190,7 @@ impl TunnelHandle {
                     }
                 }
             }
-            if !self.wait_for_exit(TERM_GRACE)? {
+            if !Self::wait_for_exit(child, TERM_GRACE)? {
                 unsafe {
                     if killpg(pgrp, SIGKILL) != 0 {
                         let err = io::Error::last_os_error();
@@ -164,14 +199,14 @@ impl TunnelHandle {
                         }
                     }
                 }
-                if !self.wait_for_exit(STOP_WAIT_TIMEOUT)? {
+                if !Self::wait_for_exit(child, STOP_WAIT_TIMEOUT)? {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!("进程 {pid} 停止超时"),
                     ));
                 }
             }
-            self.child.wait()?;
+            child.wait()?;
             if let Some(err) = signal_error {
                 return Err(err);
             }

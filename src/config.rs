@@ -121,6 +121,8 @@ pub struct ConfigFile {
     pub version: u32,
     #[serde(default)]
     pub autostart: bool,
+    #[serde(default)]
+    pub jumpserver_api: crate::jumpserver::JumpServerApiConfig,
     pub tunnels: Vec<TunnelConfig>,
 }
 
@@ -144,6 +146,7 @@ impl ConfigFile {
         if !path.exists() {
             return Ok(Self {
                 version: DEFAULT_VERSION,
+                jumpserver_api: crate::jumpserver::JumpServerApiConfig::default(),
                 autostart: false,
                 tunnels: Vec::new(),
             });
@@ -192,12 +195,23 @@ impl TunnelConfig {
         for (field, value) in [
             ("name", &self.name),
             ("jump_host", &self.jump_host),
-            ("jump_user", &self.jump_user),
             ("target_host", &self.target_host),
-            ("target_user", &self.target_user),
         ] {
             if value.trim().is_empty() {
                 return Err(ConfigError::EmptyField(field));
+            }
+        }
+        // JumpServer connection-token tunnels derive the user from the Access
+        // Key and discover the asset system account automatically, so both
+        // fields may be blank in that mode.
+        if self.proxy == ProxyKind::Ssh {
+            for (field, value) in [
+                ("jump_user", &self.jump_user),
+                ("target_user", &self.target_user),
+            ] {
+                if value.trim().is_empty() {
+                    return Err(ConfigError::EmptyField(field));
+                }
             }
         }
 
@@ -236,7 +250,7 @@ impl TunnelConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, ConfigFile, TunnelConfig, TunnelMode};
+    use super::{ConfigError, ConfigFile, ProxyKind, TunnelConfig, TunnelMode};
     use serde::{Deserialize, Serialize};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -400,6 +414,7 @@ mod tests {
         let path = tmp.path().join("config.toml");
         let file = ConfigFile {
             version: 1,
+            jumpserver_api: crate::jumpserver::JumpServerApiConfig::default(),
             autostart: false,
             tunnels: vec![valid_config()],
         };
@@ -421,6 +436,7 @@ mod tests {
 
         let file = ConfigFile {
             version: 1,
+            jumpserver_api: crate::jumpserver::JumpServerApiConfig::default(),
             autostart: true,
             tunnels: vec![valid_config()],
         };
@@ -463,6 +479,7 @@ extra_args = []
             loaded,
             ConfigFile {
                 version: 1,
+                jumpserver_api: crate::jumpserver::JumpServerApiConfig::default(),
                 autostart: false,
                 tunnels: vec![],
             }
@@ -477,6 +494,7 @@ extra_args = []
         cfg.local_host = "0.0.0.0".into();
         let toml = toml::to_string_pretty(&ConfigFile {
             version: 1,
+            jumpserver_api: crate::jumpserver::JumpServerApiConfig::default(),
             autostart: false,
             tunnels: vec![cfg],
         })
@@ -496,6 +514,7 @@ extra_args = []
         cfg.local_port = 0;
         let toml = toml::to_string_pretty(&ConfigFile {
             version: 1,
+            jumpserver_api: crate::jumpserver::JumpServerApiConfig::default(),
             autostart: false,
             tunnels: vec![cfg],
         })
@@ -524,6 +543,7 @@ extra_args = []
         let path = tmp.path().join("nested").join("deep").join("config.toml");
         let file = ConfigFile {
             version: 1,
+            jumpserver_api: crate::jumpserver::JumpServerApiConfig::default(),
             autostart: false,
             tunnels: vec![valid_config()],
         };
@@ -560,6 +580,7 @@ extra_args = []
         let path = tmp.path().join("config.toml");
         let first = ConfigFile {
             version: 1,
+            jumpserver_api: crate::jumpserver::JumpServerApiConfig::default(),
             autostart: false,
             tunnels: vec![valid_config()],
         };
@@ -583,6 +604,7 @@ extra_args = []
 
         let big = ConfigFile {
             version: 1,
+            jumpserver_api: crate::jumpserver::JumpServerApiConfig::default(),
             autostart: false,
             tunnels: (0..200)
                 .map(|i| {
@@ -686,6 +708,15 @@ extra_args = []
         let file = ConfigFile::load(&path).unwrap();
         assert_eq!(file.tunnels.len(), 1);
         assert_eq!(file.tunnels[0].proxy, super::ProxyKind::Ssh);
+    }
+
+    #[test]
+    fn jumpserver_token_mode_allows_blank_users() {
+        let mut cfg = valid_config();
+        cfg.proxy = ProxyKind::JumpServer;
+        cfg.jump_user.clear();
+        cfg.target_user.clear();
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
